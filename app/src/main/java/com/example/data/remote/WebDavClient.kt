@@ -1,0 +1,532 @@
+package com.example.data.remote
+
+import android.util.Xml
+import com.example.data.prefs.VaultSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Authenticator
+import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.Route
+import okio.BufferedSink
+import okio.source
+import org.xmlpull.v1.XmlPullParser
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.io.StringReader
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+data class WebDavResource(
+    val name: String,
+    val href: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModified: String?,
+)
+
+class WebDavClient {
+
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .build()
+
+    private fun clientFor(settings: VaultSettings): OkHttpClient {
+        if (settings.username.isBlank() && settings.password.isBlank()) {
+            return baseClient
+        }
+        return baseClient.newBuilder()
+            .authenticator(WebDavAuthenticator(settings.username, settings.password))
+            .build()
+    }
+
+    private fun buildEndpointUrl(baseUrl: String, relativePath: String, isDirectory: Boolean): String {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        val cleanRel = relativePath.trim().trim('/')
+        if (cleanRel.isEmpty()) {
+            return if (isDirectory) "$cleanBase/" else cleanBase
+        }
+        val baseHttp = cleanBase.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("URL WebDAV invalide : $baseUrl")
+        val builder = baseHttp.newBuilder()
+        cleanRel.split('/').filter { it.isNotEmpty() }.forEach { segment ->
+            builder.addPathSegment(segment)
+        }
+        if (isDirectory) {
+            builder.addPathSegment("")
+        }
+        return builder.build().toString()
+    }
+
+    private fun validateSettings(settings: VaultSettings) {
+        val url = settings.webDavUrl.trim()
+        val parsed = url.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("URL WebDAV invalide ou non configurée.")
+        if (parsed.scheme != "http" && parsed.scheme != "https") {
+            throw IllegalArgumentException("Seuls les protocoles HTTP et HTTPS sont supportés.")
+        }
+    }
+
+    suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            val client = clientFor(settings)
+            val rootUrl = buildEndpointUrl(settings.webDavUrl, "", isDirectory = true)
+            val propfindRequest = Request.Builder()
+                .url(rootUrl)
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
+                .header("Depth", "0")
+                .build()
+
+            client.newCall(propfindRequest).execute().use { response ->
+                if (!response.isSuccessful && response.code != 207) {
+                    throw IOException("Échec de connexion (${response.code} ${response.message})")
+                }
+            }
+
+            ensureDirectoryHierarchyInternal(client, settings.webDavUrl, listOf("backup"))
+            "Connexion réussie et dossier racine backup/ vérifié."
+        }
+    }
+
+    suspend fun ensureDirectoryHierarchy(
+        settings: VaultSettings,
+        segments: List<String>,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            val client = clientFor(settings)
+            ensureDirectoryHierarchyInternal(client, settings.webDavUrl, segments)
+        }
+    }
+
+    private fun ensureDirectoryHierarchyInternal(
+        client: OkHttpClient,
+        baseUrl: String,
+        segments: List<String>,
+    ) {
+        var cumulative = ""
+        for (segment in segments) {
+            val cleanSegment = segment.trim('/')
+            if (cleanSegment.isEmpty()) continue
+            cumulative = if (cumulative.isEmpty()) cleanSegment else "$cumulative/$cleanSegment"
+            val dirUrl = buildEndpointUrl(baseUrl, cumulative, isDirectory = true)
+            val mkcolRequest = Request.Builder()
+                .url(dirUrl)
+                .method("MKCOL", EMPTY_BODY)
+                .build()
+
+            client.newCall(mkcolRequest).execute().use { response ->
+                val code = response.code
+                val ok = code in listOf(200, 201, 204, 301, 302, 405)
+                if (!ok) {
+                    throw IOException("MKCOL échoué sur $cumulative ($code ${response.message})")
+                }
+            }
+        }
+    }
+
+    suspend fun uploadFile(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        localFile: File,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            if (!localFile.exists() || !localFile.isFile) {
+                throw IOException("Fichier local introuvable : ${localFile.name}")
+            }
+            val client = clientFor(settings)
+            val targetUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val streamingBody = StreamingFileRequestBody(localFile, OCTET_STREAM_MEDIA_TYPE)
+            val putRequest = Request.Builder()
+                .url(targetUrl)
+                .put(streamingBody)
+                .build()
+
+            client.newCall(putRequest).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec PUT (${response.code} ${response.message})")
+                }
+            }
+        }
+    }
+
+    suspend fun listDirectory(
+        settings: VaultSettings,
+        remoteRelativeDir: String,
+    ): Result<List<WebDavResource>> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            val client = clientFor(settings)
+            val dirUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativeDir, isDirectory = true)
+            val propfindRequest = Request.Builder()
+                .url(dirUrl)
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
+                .header("Depth", "1")
+                .build()
+
+            client.newCall(propfindRequest).execute().use { response ->
+                if (response.code == 404) {
+                    return@runCatching emptyList()
+                }
+                if (!response.isSuccessful && response.code != 207) {
+                    throw IOException("Échec PROPFIND (${response.code} ${response.message})")
+                }
+                val xml = response.body?.string().orEmpty()
+                if (xml.isBlank()) return@runCatching emptyList()
+                val requestedPath = dirUrl.toHttpUrlOrNull()?.encodedPath?.trimEnd('/') ?: ""
+                parsePropfindXml(xml, requestedPath)
+            }
+        }
+    }
+
+    suspend fun downloadFile(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        destinationFile: File,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            destinationFile.parentFile?.mkdirs()
+            val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
+            val client = clientFor(settings)
+            val fileUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val request = Request.Builder()
+                .url(fileUrl)
+                .get()
+                .build()
+
+            var totalBytes = 0L
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec GET (${response.code} ${response.message})")
+                }
+                val body = response.body ?: throw IOException("Réponse vide du serveur WebDAV")
+                body.byteStream().use { input ->
+                    tempFile.outputStream().use { output ->
+                        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            totalBytes += read
+                        }
+                        output.flush()
+                    }
+                }
+            }
+
+            if (destinationFile.exists()) {
+                destinationFile.delete()
+            }
+            if (!tempFile.renameTo(destinationFile)) {
+                tempFile.copyTo(destinationFile, overwrite = true)
+                tempFile.delete()
+            }
+            totalBytes
+        }
+    }
+
+    suspend fun downloadToOutputStream(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        outputStream: OutputStream,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            val client = clientFor(settings)
+            val fileUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val request = Request.Builder()
+                .url(fileUrl)
+                .get()
+                .build()
+
+            var totalBytes = 0L
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec GET (${response.code} ${response.message})")
+                }
+                val body = response.body ?: throw IOException("Réponse vide du serveur WebDAV")
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        outputStream.write(buffer, 0, read)
+                        totalBytes += read
+                    }
+                    outputStream.flush()
+                }
+            }
+            totalBytes
+        }
+    }
+
+    suspend fun deleteResource(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            validateSettings(settings)
+            val client = clientFor(settings)
+            val targetUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val request = Request.Builder()
+                .url(targetUrl)
+                .delete()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful && response.code != 404) {
+                    throw IOException("Échec DELETE (${response.code} ${response.message})")
+                }
+            }
+        }
+    }
+
+    internal fun parsePropfindXml(xml: String, requestedEncodedPath: String): List<WebDavResource> {
+        val parser = Xml.newPullParser().apply {
+            setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+            try {
+                setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+            } catch (_: Exception) {
+                // Ignored if parser implementation disables DOCDECL implicitly
+            }
+            setInput(StringReader(xml))
+        }
+
+        val results = mutableListOf<WebDavResource>()
+        var inResponse = false
+        var currentTag: String? = null
+        var href = ""
+        var displayName = ""
+        var contentLength = 0L
+        var lastModified: String? = null
+        var isCollection = false
+
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    val localName = parser.name?.lowercase().orEmpty()
+                    when (localName) {
+                        "response" -> {
+                            inResponse = true
+                            href = ""
+                            displayName = ""
+                            contentLength = 0L
+                            lastModified = null
+                            isCollection = false
+                        }
+                        "collection" -> if (inResponse) isCollection = true
+                        "href", "displayname", "getcontentlength", "getlastmodified" -> {
+                            if (inResponse) currentTag = localName
+                        }
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    if (inResponse && currentTag != null) {
+                        val text = parser.text.orEmpty().trim()
+                        when (currentTag) {
+                            "href" -> href += text
+                            "displayname" -> displayName += text
+                            "getcontentlength" -> contentLength = text.toLongOrNull() ?: contentLength
+                            "getlastmodified" -> if (text.isNotEmpty()) lastModified = text
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    val localName = parser.name?.lowercase().orEmpty()
+                    if (localName == currentTag) {
+                        currentTag = null
+                    } else if (localName == "response" && inResponse) {
+                        inResponse = false
+                        val normalizedHrefPath = normalizeHrefPath(href)
+                        val normalizedReqPath = normalizeHrefPath(requestedEncodedPath)
+                        if (normalizedHrefPath.isNotEmpty() && normalizedHrefPath != normalizedReqPath) {
+                            val resolvedName = displayName.ifBlank {
+                                decodedLastSegment(normalizedHrefPath)
+                            }
+                            if (resolvedName.isNotBlank()) {
+                                results.add(
+                                    WebDavResource(
+                                        name = resolvedName,
+                                        href = href,
+                                        isDirectory = isCollection,
+                                        sizeBytes = contentLength,
+                                        lastModified = lastModified,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+        return results
+    }
+
+    private fun normalizeHrefPath(rawHref: String): String {
+        val withoutScheme = if (rawHref.startsWith("http://") || rawHref.startsWith("https://")) {
+            rawHref.toHttpUrlOrNull()?.encodedPath ?: rawHref
+        } else {
+            rawHref
+        }
+        return withoutScheme.trimEnd('/')
+    }
+
+    private fun decodedLastSegment(path: String): String {
+        val last = path.substringAfterLast('/')
+        return try {
+            URLDecoder.decode(last, StandardCharsets.UTF_8.name())
+        } catch (_: Exception) {
+            last
+        }
+    }
+
+    private class StreamingFileRequestBody(
+        private val file: File,
+        private val contentType: MediaType,
+    ) : RequestBody() {
+        override fun contentType(): MediaType = contentType
+        override fun contentLength(): Long = file.length()
+        override fun writeTo(sink: BufferedSink) {
+            file.source().use { source ->
+                sink.writeAll(source)
+            }
+        }
+    }
+
+    private class WebDavAuthenticator(
+        private val username: String,
+        private val password: String,
+    ) : Authenticator {
+
+        private val nonceCounter = AtomicInteger(0)
+        private val random = SecureRandom()
+
+        override fun authenticate(route: Route?, response: Response): Request? {
+            if (responseCount(response) >= 2) {
+                return null
+            }
+            val challenges = response.challenges()
+            val digestChallenge = challenges.firstOrNull { it.scheme.equals("Digest", ignoreCase = true) }
+            if (digestChallenge != null) {
+                val authHeader = buildDigestHeader(response.request, digestChallenge.authParams)
+                    ?: return null
+                return response.request.newBuilder()
+                    .header("Authorization", authHeader)
+                    .build()
+            }
+
+            val basicChallenge = challenges.firstOrNull { it.scheme.equals("Basic", ignoreCase = true) }
+            if (basicChallenge != null) {
+                val credential = Credentials.basic(username, password, StandardCharsets.UTF_8)
+                if (response.request.header("Authorization") == credential) {
+                    return null
+                }
+                return response.request.newBuilder()
+                    .header("Authorization", credential)
+                    .build()
+            }
+            return null
+        }
+
+        private fun buildDigestHeader(request: Request, params: Map<String?, String>): String? {
+            val realm = params["realm"] ?: return null
+            val nonce = params["nonce"] ?: return null
+            val algorithm = params["algorithm"] ?: "MD5"
+            val digestAlgo = when {
+                algorithm.startsWith("SHA-256", ignoreCase = true) -> "SHA-256"
+                algorithm.startsWith("MD5", ignoreCase = true) -> "MD5"
+                else -> return null
+            }
+            val qopOptions = params["qop"]?.split(',')?.map { it.trim() }.orEmpty()
+            val qop = if ("auth" in qopOptions) "auth" else null
+
+            val uri = request.url.encodedPath +
+                (request.url.encodedQuery?.let { "?$it" }.orEmpty())
+
+            val cnonceBytes = ByteArray(8).also { random.nextBytes(it) }
+            val cnonce = cnonceBytes.joinToString("") { "%02x".format(it) }
+            val nc = "%08x".format(nonceCounter.incrementAndGet())
+
+            var ha1 = hashHex(digestAlgo, "$username:$realm:$password")
+            if (algorithm.endsWith("-sess", ignoreCase = true)) {
+                ha1 = hashHex(digestAlgo, "$ha1:$nonce:$cnonce")
+            }
+            val ha2 = hashHex(digestAlgo, "${request.method}:$uri")
+
+            val responseHash = if (qop != null) {
+                hashHex(digestAlgo, "$ha1:$nonce:$nc:$cnonce:$qop:$ha2")
+            } else {
+                hashHex(digestAlgo, "$ha1:$nonce:$ha2")
+            }
+
+            val parts = mutableListOf(
+                """username="$username"""",
+                """realm="$realm"""",
+                """nonce="$nonce"""",
+                """uri="$uri"""",
+                """algorithm=$algorithm""",
+                """response="$responseHash"""",
+            )
+            if (qop != null) {
+                parts += """qop=$qop"""
+                parts += """nc=$nc"""
+                parts += """cnonce="$cnonce""""
+            }
+            params["opaque"]?.let { parts += """opaque="$it"""" }
+            return "Digest ${parts.joinToString(", ")}"
+        }
+
+        private fun hashHex(algo: String, input: String): String {
+            val digest = MessageDigest.getInstance(algo).digest(input.toByteArray(StandardCharsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun responseCount(response: Response): Int {
+            var count = 1
+            var prior = response.priorResponse
+            while (prior != null) {
+                count++
+                prior = prior.priorResponse
+            }
+            return count
+        }
+    }
+
+    companion object {
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
+        private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
+        private val PROPFIND_BODY = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+                <d:prop>
+                    <d:displayname/>
+                    <d:getcontentlength/>
+                    <d:getlastmodified/>
+                    <d:resourcetype/>
+                </d:prop>
+            </d:propfind>
+        """.trimIndent()
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Clouded",
+  "description": "Centralized Android backup vault receiving app backups via IPC Intents and syncing them securely to a WebDAV server.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

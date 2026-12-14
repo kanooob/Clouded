@@ -1,0 +1,601 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
+import com.example.data.local.AppApprovalStatus
+import com.example.data.local.AppPolicyEntity
+import com.example.domain.BackupPathSpec
+import com.example.ui.theme.LocalVaultStatusColors
+import com.example.ui.viewmodel.ConnectionTestState
+import com.example.ui.viewmodel.SettingsViewModel
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    viewModel: SettingsViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val draft by viewModel.draftSettings.collectAsStateWithLifecycle()
+    val testState by viewModel.connectionTest.collectAsStateWithLifecycle()
+    val savedConfirmation by viewModel.savedConfirmation.collectAsStateWithLifecycle()
+    val appPolicies by viewModel.appPolicies.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var showDeveloperGuide by remember { mutableStateOf(false) }
+
+    LaunchedEffect(savedConfirmation) {
+        if (!savedConfirmation.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(savedConfirmation!!)
+            viewModel.clearSavedConfirmation()
+        }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(
+                            text = "Configuration",
+                            style = MaterialTheme.typography.headlineSmall,
+                        )
+                        Text(
+                            text = "Coffre WebDAV & sécurité IPC",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+            )
+        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 720.dp),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.Person,
+                        title = "Profil utilisateur distant",
+                    ) {
+                        OutlinedTextField(
+                            value = draft.vaultUser,
+                            onValueChange = viewModel::updateVaultUser,
+                            label = { Text("Nom [utilisateur]") },
+                            placeholder = { Text("default") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_vault_user_input"),
+                        )
+                        val previewUser = BackupPathSpec.sanitizeUser(draft.vaultUser)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Chemin WebDAV : backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.Dns,
+                        title = "Serveur WebDAV",
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Identifiants chiffrés via Android Keystore (AES-256-GCM)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = draft.webDavUrl,
+                            onValueChange = viewModel::updateWebDavUrl,
+                            label = { Text("URL du serveur WebDAV") },
+                            placeholder = { Text("https://nas.local:5006/dav") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_webdav_url_input"),
+                        )
+
+                        OutlinedTextField(
+                            value = draft.username,
+                            onValueChange = viewModel::updateUsername,
+                            label = { Text("Nom d'utilisateur") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_username_input"),
+                        )
+
+                        OutlinedTextField(
+                            value = draft.password,
+                            onValueChange = viewModel::updatePassword,
+                            label = { Text("Mot de passe") },
+                            singleLine = true,
+                            visualTransformation = if (passwordVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { passwordVisible = !passwordVisible },
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
+                                ) {
+                                    Icon(
+                                        imageVector = if (passwordVisible) {
+                                            Icons.Rounded.VisibilityOff
+                                        } else {
+                                            Icons.Rounded.Visibility
+                                        },
+                                        contentDescription = "Afficher ou masquer le mot de passe",
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_password_input"),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = viewModel::testConnection,
+                                enabled = testState !is ConnectionTestState.Testing,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_test_connection_button"),
+                            ) {
+                                if (testState is ConnectionTestState.Testing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text("Tester la connexion")
+                            }
+
+                            Button(
+                                onClick = viewModel::saveSettings,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_save_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Save,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Enregistrer")
+                            }
+                        }
+
+                        ConnectionStatusFeedback(testState = testState)
+                    }
+                }
+
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.Security,
+                        title = "Autorisations des applications",
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "Autoriser automatiquement toute nouvelle application",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    text = if (draft.autoApproveNewApps) {
+                                        "Les nouvelles apps peuvent déposer sans validation manuelle."
+                                    } else {
+                                        "Mode strict : validation manuelle requise au premier dépôt."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = draft.autoApproveNewApps,
+                                onCheckedChange = viewModel::updateAutoApprove,
+                                modifier = Modifier.testTag("settings_auto_approve_switch"),
+                            )
+                        }
+
+                        if (appPolicies.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                            Text(
+                                text = "Applications connues",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            appPolicies.forEach { policy ->
+                                AppPolicyRow(
+                                    policy = policy,
+                                    onUpdate = { status ->
+                                        viewModel.setAppPolicyStatus(policy, status)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.Wifi,
+                        title = "Contrainte réseau WorkManager",
+                    ) {
+                        NetworkConstraintOption(
+                            title = "Wi-Fi uniquement",
+                            subtitle = "Évite la consommation de données mobiles pour les gros fichiers.",
+                            selected = draft.wifiOnly,
+                            onClick = { viewModel.updateWifiOnly(true) },
+                            tag = "settings_network_wifi_only",
+                        )
+                        NetworkConstraintOption(
+                            title = "Toutes connexions",
+                            subtitle = "Synchronise dès qu'un réseau Wi-Fi ou cellulaire est disponible.",
+                            selected = !draft.wifiOnly,
+                            onClick = { viewModel.updateWifiOnly(false) },
+                            tag = "settings_network_all",
+                        )
+                    }
+                }
+
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.Code,
+                        title = "Intégration développeur (IPC)",
+                    ) {
+                        Text(
+                            text = "Vous développez une application tierce ? Consultez le tutoriel pas-à-pas pour déposer et restaurer des sauvegardes via les Intents Clouded.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Actions : DEPOSIT_BACKUP · FETCH_BACKUP",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { showDeveloperGuide = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("settings_open_developer_guide_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Code,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Ouvrir le tutoriel d'intégration")
+                        }
+                    }
+                }
+
+                item {
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "Clouded v${BuildConfig.VERSION_NAME} (SemVer)",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                text = "Incrément mineur 1.1.0 : ajout du guide développeur IPC intégré dans les paramètres, rétrocompatible avec le contrat v1.0.0.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDeveloperGuide) {
+        DeveloperGuideSheet(
+            onDismiss = { showDeveloperGuide = false },
+        )
+    }
+}
+
+@Composable
+private fun SectionCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ConnectionStatusFeedback(testState: ConnectionTestState) {
+    val statusColors = LocalVaultStatusColors.current
+    when (testState) {
+        ConnectionTestState.Idle, ConnectionTestState.Testing -> Unit
+        is ConnectionTestState.Success -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = statusColors.syncedContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = statusColors.synced,
+                    )
+                    Text(
+                        text = testState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = statusColors.synced,
+                    )
+                }
+            }
+        }
+        is ConnectionTestState.Error -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        text = testState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppPolicyRow(
+    policy: AppPolicyEntity,
+    onUpdate: (AppApprovalStatus) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(
+                text = policy.appLabel,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            )
+            Text(
+                text = policy.packageName,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(
+                selected = policy.status == AppApprovalStatus.ALLOWED,
+                onClick = { onUpdate(AppApprovalStatus.ALLOWED) },
+                label = { Text("Autorisée") },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            )
+            FilterChip(
+                selected = policy.status == AppApprovalStatus.DENIED,
+                onClick = { onUpdate(AppApprovalStatus.DENIED) },
+                label = { Text("Refusée") },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NetworkConstraintOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    tag: String,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            1.dp,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+        ),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag(tag),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = selected, onClick = onClick)
+            Spacer(modifier = Modifier.width(8.dp))
+            Column {
+                Text(text = title, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}

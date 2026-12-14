@@ -1,0 +1,112 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.CloudedApplication
+import com.example.data.RemoteAppGroup
+import com.example.data.prefs.VaultSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface ExplorerUiState {
+    data object Unconfigured : ExplorerUiState
+    data object Loading : ExplorerUiState
+    data class Success(
+        val groups: List<RemoteAppGroup>,
+        val vaultUser: String,
+    ) : ExplorerUiState
+    data class Error(val message: String) : ExplorerUiState
+}
+
+class VaultExplorerViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val container = (application as CloudedApplication).container
+    private val backupRepo = container.backupRepository
+    private val settingsRepo = container.settingsRepository
+
+    private val _uiState = MutableStateFlow<ExplorerUiState>(ExplorerUiState.Loading)
+    val uiState: StateFlow<ExplorerUiState> = _uiState.asStateFlow()
+
+    private val _actionMessage = MutableStateFlow<String?>(null)
+    val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    val settings: StateFlow<VaultSettings> = settingsRepo.settings
+
+    init {
+        refresh()
+    }
+
+    fun refresh() {
+        val currentSettings = settingsRepo.currentSettings()
+        if (!currentSettings.isServerConfigured) {
+            _uiState.value = ExplorerUiState.Unconfigured
+            return
+        }
+        viewModelScope.launch {
+            _uiState.value = ExplorerUiState.Loading
+            val result = backupRepo.listVaultApps()
+            _uiState.value = if (result.isSuccess) {
+                ExplorerUiState.Success(
+                    groups = result.getOrThrow(),
+                    vaultUser = currentSettings.vaultUser,
+                )
+            } else {
+                ExplorerUiState.Error(
+                    result.exceptionOrNull()?.message ?: "Impossible de joindre le serveur WebDAV.",
+                )
+            }
+        }
+    }
+
+    fun deleteRemoteBackup(packageId: String, systemName: String, fileName: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = backupRepo.deleteRemoteBackup(packageId, systemName, fileName)
+            _isBusy.value = false
+            if (result.isSuccess) {
+                _actionMessage.value = "Sauvegarde supprimée : $fileName"
+                refresh()
+            } else {
+                _actionMessage.value = result.exceptionOrNull()?.message ?: "Échec de suppression."
+            }
+        }
+    }
+
+    fun exportRemoteBackupToUri(
+        packageId: String,
+        systemName: String,
+        fileName: String,
+        destinationUri: Uri,
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val app = getApplication<CloudedApplication>()
+            val result = withContext(Dispatchers.IO) {
+                val stream = app.contentResolver.openOutputStream(destinationUri)
+                    ?: return@withContext Result.failure<Long>(IllegalStateException("Impossible d'écrire le fichier local."))
+                stream.use { output ->
+                    backupRepo.exportRemoteBackup(packageId, systemName, fileName, output)
+                }
+            }
+            _isBusy.value = false
+            _actionMessage.value = if (result.isSuccess) {
+                "Sauvegarde exportée localement ($fileName)."
+            } else {
+                result.exceptionOrNull()?.message ?: "Échec de l'export local."
+            }
+        }
+    }
+
+    fun clearActionMessage() {
+        _actionMessage.value = null
+    }
+}

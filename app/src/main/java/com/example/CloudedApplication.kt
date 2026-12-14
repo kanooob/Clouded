@@ -1,0 +1,31 @@
+package com.example
+
+import android.app.Application
+import com.example.data.BackupRepository
+import com.example.data.local.AppDatabase
+import com.example.data.prefs.VaultSettingsRepository
+import com.example.data.remote.WebDavClient
+
+class AppContainer(application: Application) {
+    val database: AppDatabase by lazy { AppDatabase.build(application) }
+    val settingsRepository: VaultSettingsRepository by lazy { VaultSettingsRepository(application) }
+    val webDavClient: WebDavClient by lazy { WebDavClient() }
+    val backupRepository: BackupRepository by lazy {
+        BackupRepository(
+            context = application,
+            database = database,
+            settingsRepository = settingsRepository,
+            webDavClient = webDavClient,
+        )
+    }
+}
+
+class CloudedApplication : Application() {
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+    }
+}
