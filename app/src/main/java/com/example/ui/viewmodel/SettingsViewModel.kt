@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.CloudedApplication
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
+import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -26,6 +27,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val container = (application as CloudedApplication).container
     private val settingsRepo = container.settingsRepository
     private val backupRepo = container.backupRepository
+    private val localVaultStorage = container.localVaultStorage
     private val webDavClient = container.webDavClient
 
     private val _draftSettings = MutableStateFlow(settingsRepo.currentSettings())
@@ -47,6 +49,36 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun updateVaultUser(value: String) {
         _draftSettings.value = _draftSettings.value.copy(vaultUser = value)
     }
+
+    fun updateStorageMode(mode: StorageMode) {
+        val updated = _draftSettings.value.copy(storageMode = mode)
+        _draftSettings.value = updated
+        settingsRepo.updateSettings(updated)
+        _connectionTest.value = ConnectionTestState.Idle
+        _savedConfirmation.value = if (mode == StorageMode.LOCAL) {
+            "Stockage local sur le téléphone activé."
+        } else {
+            "Stockage distant WebDAV activé."
+        }
+    }
+
+    fun updateLocalTreeUri(uriString: String) {
+        val updated = _draftSettings.value.copy(
+            storageMode = StorageMode.LOCAL,
+            localTreeUri = uriString,
+        )
+        _draftSettings.value = updated
+        settingsRepo.updateSettings(updated)
+        _connectionTest.value = ConnectionTestState.Idle
+        _savedConfirmation.value = if (uriString.isBlank()) {
+            "Retour au stockage interne privé de Clouded."
+        } else {
+            "Dossier du téléphone configuré."
+        }
+    }
+
+    fun getLocalDisplayLocation(settings: VaultSettings): String =
+        localVaultStorage.getDisplayLocation(settings)
 
     fun updateWebDavUrl(value: String) {
         _draftSettings.value = _draftSettings.value.copy(webDavUrl = value)
@@ -88,12 +120,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             _connectionTest.value = ConnectionTestState.Testing
-            val result = webDavClient.testConnection(settingsRepo.currentSettings())
+            val saved = settingsRepo.currentSettings()
+            val result = if (saved.storageMode == StorageMode.LOCAL) {
+                localVaultStorage.verifyStorage(saved)
+            } else {
+                webDavClient.testConnection(saved)
+            }
             _connectionTest.value = if (result.isSuccess) {
                 ConnectionTestState.Success(result.getOrThrow())
             } else {
                 ConnectionTestState.Error(
-                    result.exceptionOrNull()?.message ?: "Connexion WebDAV impossible.",
+                    result.exceptionOrNull()?.message ?: "Vérification impossible.",
                 )
             }
         }

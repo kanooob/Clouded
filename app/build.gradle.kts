@@ -14,11 +14,11 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.clouded.galaxi"
+    applicationId = "fr.galaxie.clouded"
     minSdk = 24
     targetSdk = 36
-    versionCode = 10100
-    versionName = "1.1.0"
+    versionCode = 20000
+    versionName = "2.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

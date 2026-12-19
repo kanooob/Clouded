@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,10 +25,13 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -59,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -69,6 +76,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
+import com.example.data.prefs.StorageMode
 import com.example.domain.BackupPathSpec
 import com.example.ui.theme.LocalVaultStatusColors
 import com.example.ui.viewmodel.ConnectionTestState
@@ -85,9 +93,22 @@ fun SettingsScreen(
     val savedConfirmation by viewModel.savedConfirmation.collectAsStateWithLifecycle()
     val appPolicies by viewModel.appPolicies.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var passwordVisible by remember { mutableStateOf(false) }
     var showDeveloperGuide by remember { mutableStateOf(false) }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            }
+            viewModel.updateLocalTreeUri(uri.toString())
+        }
+    }
 
     LaunchedEffect(savedConfirmation) {
         if (!savedConfirmation.isNullOrBlank()) {
@@ -107,7 +128,11 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = "Coffre WebDAV & sécurité IPC",
+                            text = if (draft.storageMode == StorageMode.LOCAL) {
+                                "Stockage local & sécurité IPC"
+                            } else {
+                                "Coffre WebDAV & sécurité IPC"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -135,8 +160,30 @@ fun SettingsScreen(
             ) {
                 item {
                     SectionCard(
+                        icon = Icons.Rounded.Storage,
+                        title = "Emplacement de stockage",
+                    ) {
+                        NetworkConstraintOption(
+                            title = "Téléphone (stockage local)",
+                            subtitle = "Enregistre directement sur l'appareil, sans serveur ni connexion Wi-Fi.",
+                            selected = draft.storageMode == StorageMode.LOCAL,
+                            onClick = { viewModel.updateStorageMode(StorageMode.LOCAL) },
+                            tag = "settings_storage_local",
+                        )
+                        NetworkConstraintOption(
+                            title = "Serveur WebDAV (distant)",
+                            subtitle = "Synchronise vers votre NAS ou cloud WebDAV en arrière-plan.",
+                            selected = draft.storageMode == StorageMode.WEBDAV,
+                            onClick = { viewModel.updateStorageMode(StorageMode.WEBDAV) },
+                            tag = "settings_storage_webdav",
+                        )
+                    }
+                }
+
+                item {
+                    SectionCard(
                         icon = Icons.Rounded.Person,
-                        title = "Profil utilisateur distant",
+                        title = "Profil utilisateur",
                     ) {
                         OutlinedTextField(
                             value = draft.vaultUser,
@@ -149,13 +196,18 @@ fun SettingsScreen(
                                 .testTag("settings_vault_user_input"),
                         )
                         val previewUser = BackupPathSpec.sanitizeUser(draft.vaultUser)
+                        val pathLabel = if (draft.storageMode == StorageMode.LOCAL) {
+                            "Chemin local : backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>"
+                        } else {
+                            "Chemin WebDAV : backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>"
+                        }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Chemin WebDAV : backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>",
+                                text = pathLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.padding(10.dp),
                             )
@@ -163,11 +215,99 @@ fun SettingsScreen(
                     }
                 }
 
-                item {
-                    SectionCard(
-                        icon = Icons.Rounded.Dns,
-                        title = "Serveur WebDAV",
-                    ) {
+                if (draft.storageMode == StorageMode.LOCAL) {
+                    item {
+                        SectionCard(
+                            icon = Icons.Rounded.PhoneAndroid,
+                            title = "Stockage sur le téléphone",
+                        ) {
+                            Text(
+                                text = "Aucune permission de stockage large n'est demandée. Par défaut, les sauvegardes sont isolées dans le coffre privé interne de Clouded. Vous pouvez aussi choisir un dossier visible (ex: Documents/Clouded).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "Dossier actif",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = viewModel.getLocalDisplayLocation(draft),
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Button(
+                                    onClick = { folderPickerLauncher.launch(null) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_pick_local_folder_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Choisir un dossier")
+                                }
+
+                                OutlinedButton(
+                                    onClick = viewModel::testConnection,
+                                    enabled = testState !is ConnectionTestState.Testing,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_verify_local_button"),
+                                ) {
+                                    if (testState is ConnectionTestState.Testing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                    }
+                                    Text("Vérifier")
+                                }
+                            }
+
+                            if (draft.localTreeUri.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { viewModel.updateLocalTreeUri("") },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_reset_internal_folder_button"),
+                                ) {
+                                    Text("Revenir au stockage interne privé")
+                                }
+                            }
+
+                            ConnectionStatusFeedback(testState = testState)
+                        }
+                    }
+                } else {
+                    item {
+                        SectionCard(
+                            icon = Icons.Rounded.Dns,
+                            title = "Serveur WebDAV",
+                        ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -278,6 +418,7 @@ fun SettingsScreen(
                         }
 
                         ConnectionStatusFeedback(testState = testState)
+                        }
                     }
                 }
 
@@ -331,25 +472,27 @@ fun SettingsScreen(
                     }
                 }
 
-                item {
-                    SectionCard(
-                        icon = Icons.Rounded.Wifi,
-                        title = "Contrainte réseau WorkManager",
-                    ) {
-                        NetworkConstraintOption(
-                            title = "Wi-Fi uniquement",
-                            subtitle = "Évite la consommation de données mobiles pour les gros fichiers.",
-                            selected = draft.wifiOnly,
-                            onClick = { viewModel.updateWifiOnly(true) },
-                            tag = "settings_network_wifi_only",
-                        )
-                        NetworkConstraintOption(
-                            title = "Toutes connexions",
-                            subtitle = "Synchronise dès qu'un réseau Wi-Fi ou cellulaire est disponible.",
-                            selected = !draft.wifiOnly,
-                            onClick = { viewModel.updateWifiOnly(false) },
-                            tag = "settings_network_all",
-                        )
+                if (draft.storageMode == StorageMode.WEBDAV) {
+                    item {
+                        SectionCard(
+                            icon = Icons.Rounded.Wifi,
+                            title = "Contrainte réseau WorkManager",
+                        ) {
+                            NetworkConstraintOption(
+                                title = "Wi-Fi uniquement",
+                                subtitle = "Évite la consommation de données mobiles pour les gros fichiers.",
+                                selected = draft.wifiOnly,
+                                onClick = { viewModel.updateWifiOnly(true) },
+                                tag = "settings_network_wifi_only",
+                            )
+                            NetworkConstraintOption(
+                                title = "Toutes connexions",
+                                subtitle = "Synchronise dès qu'un réseau Wi-Fi ou cellulaire est disponible.",
+                                selected = !draft.wifiOnly,
+                                onClick = { viewModel.updateWifiOnly(false) },
+                                tag = "settings_network_all",
+                            )
+                        }
                     }
                 }
 
@@ -410,7 +553,7 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "Incrément mineur 1.1.0 : ajout du guide développeur IPC intégré dans les paramètres, rétrocompatible avec le contrat v1.0.0.",
+                                text = "Incrément majeur 2.0.0 : changement d'identifiant d'application vers fr.galaxie.clouded (pensez à mettre à jour <queries> et setPackage dans les apps clientes).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

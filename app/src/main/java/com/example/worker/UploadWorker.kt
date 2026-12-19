@@ -44,6 +44,30 @@ class UploadWorker(
         }
 
         val settings = settingsRepo.currentSettings()
+        if (settings.storageMode == com.example.data.prefs.StorageMode.LOCAL) {
+            val localSave = app.container.localVaultStorage.saveBackup(
+                settings = settings,
+                vaultUser = record.vaultUser,
+                systemName = record.systemName,
+                packageId = record.callingPackage,
+                fileName = record.fileName,
+                sourceFile = localFile,
+            )
+            return if (localSave.isSuccess) {
+                localFile.delete()
+                backupDao.updateTransferState(
+                    id = recordId,
+                    status = TransferStatus.SYNCED,
+                    errorMessage = null,
+                    localPath = null,
+                )
+                Result.success()
+            } else {
+                val msg = localSave.exceptionOrNull()?.message ?: "Erreur d'écriture locale"
+                handleTransferFailure(backupDao, recordId, localPath, msg)
+            }
+        }
+
         if (!settings.isServerConfigured) {
             backupDao.updateTransferState(
                 id = recordId,

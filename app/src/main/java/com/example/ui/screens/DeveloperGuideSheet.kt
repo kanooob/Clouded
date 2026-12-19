@@ -75,6 +75,13 @@ fun DeveloperGuideSheet(
                     android:resource="@xml/file_paths" />
             </provider>
         </application>
+
+        <!-- res/xml/file_paths.xml -->
+        <?xml version="1.0" encoding="utf-8"?>
+        <paths>
+            <cache-path name="backups" path="backups/" />
+            <files-path name="backup_files" path="backups/" />
+        </paths>
         """.trimIndent()
     }
 
@@ -182,7 +189,7 @@ fun DeveloperGuideSheet(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Permettez à n'importe quelle application Android de déposer et restaurer ses sauvegardes sur votre serveur WebDAV via Clouded en 3 étapes.",
+                    text = "Permettez à n'importe quelle application Android de déposer et restaurer ses sauvegardes via Clouded (stockage local sur le téléphone ou WebDAV, sans rien changer côté app cliente).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -255,7 +262,7 @@ fun DeveloperGuideSheet(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "Isolation & Stockage distant",
+                                text = "Isolation & Stockage (Local / WebDAV)",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                         }

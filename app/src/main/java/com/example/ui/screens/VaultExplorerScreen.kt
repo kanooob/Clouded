@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.RemoteAppGroup
+import com.example.data.prefs.StorageMode
 import com.example.data.remote.WebDavResource
 import com.example.domain.BackupPathSpec
 import com.example.ui.util.Formatters
@@ -132,9 +133,10 @@ fun VaultExplorerScreen(
         topBar = {
             TopAppBar(
                 title = {
+                    val isLocal = settings.storageMode == StorageMode.LOCAL
                     Column {
                         Text(
-                            text = "Coffre distant",
+                            text = if (isLocal) "Coffre local" else "Coffre distant",
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
@@ -153,7 +155,7 @@ fun VaultExplorerScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Actualiser le coffre distant",
+                            contentDescription = "Actualiser le coffre",
                         )
                     }
                 },
@@ -201,7 +203,11 @@ fun VaultExplorerScreen(
                             ) {
                                 CircularProgressIndicator()
                                 Text(
-                                    text = "Interrogation PROPFIND en cours…",
+                                    text = if (settings.storageMode == StorageMode.LOCAL) {
+                                        "Lecture du stockage local…"
+                                    } else {
+                                        "Interrogation PROPFIND en cours…"
+                                    },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -224,7 +230,11 @@ fun VaultExplorerScreen(
                             ExplorerMessageCard(
                                 icon = Icons.Rounded.FolderOpen,
                                 title = "Coffre vide pour @${state.vaultUser}",
-                                body = "Aucune application n'a encore synchronisé de sauvegarde dans backup/${state.vaultUser}/android/.",
+                                body = if (settings.storageMode == StorageMode.LOCAL) {
+                                    "Aucune application n'a encore déposé de sauvegarde locale dans backup/${state.vaultUser}/android/."
+                                } else {
+                                    "Aucune application n'a encore synchronisé de sauvegarde dans backup/${state.vaultUser}/android/."
+                                },
                                 buttonLabel = "Actualiser",
                                 onAction = { viewModel.refresh() },
                             )
@@ -271,8 +281,13 @@ fun VaultExplorerScreen(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Supprimer cette sauvegarde ?") },
             text = {
+                val storageLabel = if (settings.storageMode == StorageMode.LOCAL) {
+                    "du stockage local du téléphone"
+                } else {
+                    "du serveur WebDAV"
+                }
                 Text(
-                    "Le fichier ${target.fileName} sera définitivement supprimé du serveur WebDAV pour ${target.packageId}.",
+                    text = "Le fichier ${target.fileName} sera définitivement supprimé $storageLabel pour ${target.packageId}.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },

@@ -21,7 +21,7 @@ object BackupVaultClientHelper {
     /**
      * Identifiant du package Clouded (doit correspondre à l'applicationId installé).
      */
-    const val CLOUDED_PACKAGE = "com.aistudio.clouded.galaxi"
+    const val CLOUDED_PACKAGE = "fr.galaxie.clouded"
 
     /**
      * Crée l'Intent de dépôt d'une sauvegarde locale vers Clouded.

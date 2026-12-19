@@ -8,8 +8,10 @@ import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupRecord
+import com.example.data.local.LocalVaultStorage
 import com.example.data.local.TransferDirection
 import com.example.data.local.TransferStatus
+import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettingsRepository
 import com.example.data.remote.WebDavClient
 import com.example.data.remote.WebDavResource
@@ -35,6 +37,7 @@ class BackupRepository(
     private val context: Context,
     private val database: AppDatabase,
     private val settingsRepository: VaultSettingsRepository,
+    val localVaultStorage: LocalVaultStorage,
     val webDavClient: WebDavClient,
 ) {
     private val backupDao = database.backupDao()
@@ -131,9 +134,39 @@ class BackupRepository(
                 timestampSeconds = timestampSeconds,
             )
             val insertedId = backupDao.insert(record)
-            val savedRecord = record.copy(id = insertedId)
-            UploadWorker.enqueue(context, insertedId, settings.wifiOnly)
-            savedRecord
+            if (settings.storageMode == StorageMode.LOCAL) {
+                val saveResult = localVaultStorage.saveBackup(
+                    settings = settings,
+                    vaultUser = settings.vaultUser,
+                    systemName = resolvedSystem,
+                    packageId = safePackage,
+                    fileName = generatedFileName,
+                    sourceFile = localFile,
+                )
+                if (saveResult.isSuccess) {
+                    localFile.delete()
+                    backupDao.updateTransferState(
+                        id = insertedId,
+                        status = TransferStatus.SYNCED,
+                        errorMessage = null,
+                        localPath = null,
+                    )
+                    record.copy(id = insertedId, status = TransferStatus.SYNCED, localPath = null)
+                } else {
+                    val err = saveResult.exceptionOrNull()?.message ?: "Échec d'écriture sur le téléphone."
+                    backupDao.updateTransferState(
+                        id = insertedId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = err,
+                        localPath = localFile.absolutePath,
+                    )
+                    record.copy(id = insertedId, status = TransferStatus.ERROR, errorMessage = err)
+                }
+            } else {
+                val savedRecord = record.copy(id = insertedId)
+                UploadWorker.enqueue(context, insertedId, settings.wifiOnly)
+                savedRecord
+            }
         }
     }
 
@@ -141,13 +174,56 @@ class BackupRepository(
         val record = backupDao.getById(recordId) ?: return
         if (record.direction != TransferDirection.UPLOAD) return
         val settings = settingsRepository.currentSettings()
-        backupDao.updateTransferState(
-            id = recordId,
-            status = TransferStatus.PENDING,
-            errorMessage = null,
-            localPath = record.localPath,
-        )
-        UploadWorker.enqueue(context, recordId, settings.wifiOnly)
+        if (settings.storageMode == StorageMode.LOCAL) {
+            val localFile = record.localPath?.let { File(it) }
+            if (localFile == null || !localFile.exists()) {
+                backupDao.updateTransferState(
+                    id = recordId,
+                    status = TransferStatus.ERROR,
+                    errorMessage = "Fichier local temporaire introuvable.",
+                    localPath = record.localPath,
+                )
+                return
+            }
+            backupDao.updateTransferState(
+                id = recordId,
+                status = TransferStatus.IN_PROGRESS,
+                errorMessage = null,
+                localPath = record.localPath,
+            )
+            val saveResult = localVaultStorage.saveBackup(
+                settings = settings,
+                vaultUser = record.vaultUser,
+                systemName = record.systemName,
+                packageId = record.callingPackage,
+                fileName = record.fileName,
+                sourceFile = localFile,
+            )
+            if (saveResult.isSuccess) {
+                localFile.delete()
+                backupDao.updateTransferState(
+                    id = recordId,
+                    status = TransferStatus.SYNCED,
+                    errorMessage = null,
+                    localPath = null,
+                )
+            } else {
+                backupDao.updateTransferState(
+                    id = recordId,
+                    status = TransferStatus.ERROR,
+                    errorMessage = saveResult.exceptionOrNull()?.message ?: "Échec d'écriture sur le téléphone.",
+                    localPath = record.localPath,
+                )
+            }
+        } else {
+            backupDao.updateTransferState(
+                id = recordId,
+                status = TransferStatus.PENDING,
+                errorMessage = null,
+                localPath = record.localPath,
+            )
+            UploadWorker.enqueue(context, recordId, settings.wifiOnly)
+        }
     }
 
     suspend fun deleteTransferRecord(record: BackupRecord) {
@@ -162,11 +238,19 @@ class BackupRepository(
         extraSystem: String?,
     ): Result<List<WebDavResource>> {
         val settings = settingsRepository.currentSettings()
+        val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
+        val safeSystem = BackupPathSpec.sanitizeSystem(extraSystem)
+        if (settings.storageMode == StorageMode.LOCAL) {
+            return localVaultStorage.listBackups(
+                settings = settings,
+                vaultUser = settings.vaultUser,
+                systemName = safeSystem,
+                packageId = safePackage,
+            )
+        }
         if (!settings.isServerConfigured) {
             return Result.failure(IllegalStateException("Serveur WebDAV non configuré."))
         }
-        val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
-        val safeSystem = BackupPathSpec.sanitizeSystem(extraSystem)
         val remoteDir = BackupPathSpec.buildRemoteFolderPath(
             vaultUser = settings.vaultUser,
             system = safeSystem,
@@ -187,7 +271,7 @@ class BackupRepository(
         targetFilename: String?,
     ): Result<File> {
         val settings = settingsRepository.currentSettings()
-        if (!settings.isServerConfigured) {
+        if (!settings.isStorageConfigured) {
             return Result.failure(IllegalStateException("Serveur WebDAV non configuré."))
         }
         val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
@@ -237,7 +321,18 @@ class BackupRepository(
             ),
         )
 
-        val downloadResult = webDavClient.downloadFile(settings, remotePath, destinationFile)
+        val downloadResult = if (settings.storageMode == StorageMode.LOCAL) {
+            localVaultStorage.readBackupToFile(
+                settings = settings,
+                vaultUser = settings.vaultUser,
+                systemName = safeSystem,
+                packageId = safePackage,
+                fileName = chosen.name,
+                destinationFile = destinationFile,
+            )
+        } else {
+            webDavClient.downloadFile(settings, remotePath, destinationFile)
+        }
         return if (downloadResult.isSuccess) {
             val size = downloadResult.getOrDefault(destinationFile.length())
             backupDao.insert(
@@ -271,10 +366,32 @@ class BackupRepository(
 
     suspend fun listVaultApps(systemName: String = BackupPathSpec.DEFAULT_SYSTEM): Result<List<RemoteAppGroup>> {
         val settings = settingsRepository.currentSettings()
+        val safeSystem = BackupPathSpec.sanitizeSystem(systemName)
+        if (settings.storageMode == StorageMode.LOCAL) {
+            val appFoldersResult = localVaultStorage.listAppFolders(settings, settings.vaultUser, safeSystem)
+            if (appFoldersResult.isFailure) {
+                return Result.failure(appFoldersResult.exceptionOrNull()!!)
+            }
+            val groups = mutableListOf<RemoteAppGroup>()
+            for (folderName in appFoldersResult.getOrThrow()) {
+                val pkgId = BackupPathSpec.sanitizePackageId(folderName)
+                if (pkgId.isBlank()) continue
+                val files = localVaultStorage
+                    .listBackups(settings, settings.vaultUser, safeSystem, pkgId)
+                    .getOrDefault(emptyList())
+                groups += RemoteAppGroup(
+                    packageId = pkgId,
+                    displayName = resolveInstalledAppLabel(pkgId),
+                    systemName = safeSystem,
+                    files = files,
+                )
+            }
+            return Result.success(groups.sortedByDescending { it.files.size })
+        }
+
         if (!settings.isServerConfigured) {
             return Result.failure(IllegalStateException("Serveur WebDAV non configuré."))
         }
-        val safeSystem = BackupPathSpec.sanitizeSystem(systemName)
         val systemDir = "${BackupPathSpec.ROOT_FOLDER}/${settings.vaultUser}/$safeSystem"
         val appDirsResult = webDavClient.listDirectory(settings, systemDir)
         if (appDirsResult.isFailure) {
@@ -307,6 +424,15 @@ class BackupRepository(
         fileName: String,
     ): Result<Unit> {
         val settings = settingsRepository.currentSettings()
+        if (settings.storageMode == StorageMode.LOCAL) {
+            return localVaultStorage.deleteBackup(
+                settings = settings,
+                vaultUser = settings.vaultUser,
+                systemName = systemName,
+                packageId = packageId,
+                fileName = fileName,
+            )
+        }
         val remotePath = BackupPathSpec.buildRemoteFilePath(
             vaultUser = settings.vaultUser,
             system = systemName,
@@ -323,6 +449,16 @@ class BackupRepository(
         outputStream: OutputStream,
     ): Result<Long> {
         val settings = settingsRepository.currentSettings()
+        if (settings.storageMode == StorageMode.LOCAL) {
+            return localVaultStorage.exportBackupToStream(
+                settings = settings,
+                vaultUser = settings.vaultUser,
+                systemName = systemName,
+                packageId = packageId,
+                fileName = fileName,
+                outputStream = outputStream,
+            )
+        }
         val remotePath = BackupPathSpec.buildRemoteFilePath(
             vaultUser = settings.vaultUser,
             system = systemName,

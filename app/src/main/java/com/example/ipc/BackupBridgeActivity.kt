@@ -321,7 +321,7 @@ private fun ApprovalPromptDialog(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "L'application aura uniquement accès à son propre répertoire isolé sur votre serveur WebDAV.",
+                    text = "L'application aura uniquement accès à son propre répertoire isolé dans votre coffre Clouded.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

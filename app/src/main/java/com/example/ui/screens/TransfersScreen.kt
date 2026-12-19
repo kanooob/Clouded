@@ -76,6 +76,7 @@ import com.example.R
 import com.example.data.local.BackupRecord
 import com.example.data.local.TransferDirection
 import com.example.data.local.TransferStatus
+import com.example.data.prefs.StorageMode
 import com.example.ui.theme.LocalVaultStatusColors
 import com.example.ui.util.Formatters
 import com.example.ui.viewmodel.TransferFilter
@@ -173,7 +174,8 @@ fun TransfersScreen(
                 item {
                     VaultOverviewBanner(
                         vaultUser = uiState.settings.vaultUser,
-                        isConfigured = uiState.settings.isServerConfigured,
+                        storageMode = uiState.settings.storageMode,
+                        isConfigured = uiState.settings.isStorageConfigured,
                         syncedCount = uiState.syncedCount,
                         pendingCount = uiState.pendingOrActiveCount,
                         errorCount = uiState.errorCount,
@@ -201,7 +203,7 @@ fun TransfersScreen(
                 if (uiState.records.isEmpty()) {
                     item {
                         EmptyTransfersCard(
-                            isServerConfigured = uiState.settings.isServerConfigured,
+                            isStorageConfigured = uiState.settings.isStorageConfigured,
                             onConfigureClick = onOpenSettings,
                             onManualDepositClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
                         )
@@ -227,6 +229,7 @@ fun TransfersScreen(
 @Composable
 private fun VaultOverviewBanner(
     vaultUser: String,
+    storageMode: StorageMode,
     isConfigured: Boolean,
     syncedCount: Int,
     pendingCount: Int,
@@ -296,8 +299,13 @@ private fun VaultOverviewBanner(
                         ),
                         modifier = Modifier.testTag("banner_server_status"),
                     ) {
+                        val statusText = when {
+                            storageMode == StorageMode.LOCAL -> "Local actif"
+                            isConfigured -> "WebDAV actif"
+                            else -> "À configurer"
+                        }
                         Text(
-                            text = if (isConfigured) "WebDAV actif" else "À configurer",
+                            text = statusText,
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -580,7 +588,7 @@ private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, v
 
 @Composable
 private fun EmptyTransfersCard(
-    isServerConfigured: Boolean,
+    isStorageConfigured: Boolean,
     onConfigureClick: () -> Unit,
     onManualDepositClick: () -> Unit,
 ) {
@@ -615,12 +623,12 @@ private fun EmptyTransfersCard(
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (!isServerConfigured) {
+                if (!isStorageConfigured) {
                     Button(
                         onClick = onConfigureClick,
                         modifier = Modifier.testTag("empty_configure_button"),
                     ) {
-                        Text("Configurer WebDAV")
+                        Text("Configurer le stockage")
                     }
                 }
                 OutlinedButton(

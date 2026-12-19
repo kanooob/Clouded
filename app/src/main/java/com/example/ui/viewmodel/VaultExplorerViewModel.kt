@@ -6,11 +6,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.CloudedApplication
 import com.example.data.RemoteAppGroup
+import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -42,12 +45,19 @@ class VaultExplorerViewModel(application: Application) : AndroidViewModel(applic
     val settings: StateFlow<VaultSettings> = settingsRepo.settings
 
     init {
-        refresh()
+        viewModelScope.launch {
+            settingsRepo.settings
+                .map { Triple(it.storageMode, it.localTreeUri, it.vaultUser to it.webDavUrl) }
+                .distinctUntilChanged()
+                .collect {
+                    refresh()
+                }
+        }
     }
 
     fun refresh() {
         val currentSettings = settingsRepo.currentSettings()
-        if (!currentSettings.isServerConfigured) {
+        if (!currentSettings.isStorageConfigured) {
             _uiState.value = ExplorerUiState.Unconfigured
             return
         }
@@ -60,8 +70,13 @@ class VaultExplorerViewModel(application: Application) : AndroidViewModel(applic
                     vaultUser = currentSettings.vaultUser,
                 )
             } else {
+                val fallback = if (currentSettings.storageMode == StorageMode.LOCAL) {
+                    "Impossible de lire le stockage local du téléphone."
+                } else {
+                    "Impossible de joindre le serveur WebDAV."
+                }
                 ExplorerUiState.Error(
-                    result.exceptionOrNull()?.message ?: "Impossible de joindre le serveur WebDAV.",
+                    result.exceptionOrNull()?.message ?: fallback,
                 )
             }
         }

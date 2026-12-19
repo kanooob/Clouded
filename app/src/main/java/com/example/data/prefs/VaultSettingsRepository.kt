@@ -7,8 +7,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class StorageMode {
+    WEBDAV,
+    LOCAL,
+}
+
 data class VaultSettings(
     val vaultUser: String = BackupPathSpec.DEFAULT_USER,
+    val storageMode: StorageMode = StorageMode.WEBDAV,
+    val localTreeUri: String = "",
     val webDavUrl: String = "",
     val username: String = "",
     val password: String = "",
@@ -19,6 +26,12 @@ data class VaultSettings(
         get() = webDavUrl.isNotBlank() &&
             (webDavUrl.startsWith("https://", ignoreCase = true) ||
                 webDavUrl.startsWith("http://", ignoreCase = true))
+
+    val isStorageConfigured: Boolean
+        get() = when (storageMode) {
+            StorageMode.LOCAL -> true
+            StorageMode.WEBDAV -> isServerConfigured
+        }
 }
 
 class VaultSettingsRepository(context: Context) {
@@ -41,6 +54,8 @@ class VaultSettingsRepository(context: Context) {
 
         prefs.edit()
             .putString(KEY_VAULT_USER, sanitizedUser)
+            .putString(KEY_STORAGE_MODE, newSettings.storageMode.name)
+            .putString(KEY_LOCAL_TREE_URI, newSettings.localTreeUri.trim())
             .putString(KEY_WEBDAV_URL, normalizedUrl)
             .putString(KEY_WEBDAV_USERNAME, encryptedUser)
             .putString(KEY_WEBDAV_PASSWORD, encryptedPass)
@@ -50,14 +65,21 @@ class VaultSettingsRepository(context: Context) {
 
         _settings.value = newSettings.copy(
             vaultUser = sanitizedUser,
+            localTreeUri = newSettings.localTreeUri.trim(),
             webDavUrl = normalizedUrl,
             username = newSettings.username.trim(),
         )
     }
 
     private fun readFromPrefs(): VaultSettings {
+        val modeName = prefs.getString(KEY_STORAGE_MODE, StorageMode.WEBDAV.name)
+        val storageMode = runCatching { StorageMode.valueOf(modeName.orEmpty()) }
+            .getOrDefault(StorageMode.WEBDAV)
+
         return VaultSettings(
             vaultUser = BackupPathSpec.sanitizeUser(prefs.getString(KEY_VAULT_USER, BackupPathSpec.DEFAULT_USER)),
+            storageMode = storageMode,
+            localTreeUri = prefs.getString(KEY_LOCAL_TREE_URI, "").orEmpty(),
             webDavUrl = prefs.getString(KEY_WEBDAV_URL, "").orEmpty(),
             username = KeystoreCrypto.decrypt(prefs.getString(KEY_WEBDAV_USERNAME, "").orEmpty()),
             password = KeystoreCrypto.decrypt(prefs.getString(KEY_WEBDAV_PASSWORD, "").orEmpty()),
@@ -69,6 +91,8 @@ class VaultSettingsRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "clouded_secure_prefs"
         private const val KEY_VAULT_USER = "vault_user"
+        private const val KEY_STORAGE_MODE = "storage_mode"
+        private const val KEY_LOCAL_TREE_URI = "local_tree_uri"
         private const val KEY_WEBDAV_URL = "webdav_url"
         private const val KEY_WEBDAV_USERNAME = "webdav_username_enc"
         private const val KEY_WEBDAV_PASSWORD = "webdav_password_enc"
