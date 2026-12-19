@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import com.example.data.remote.WebDavResource
 import com.example.domain.BackupPathSpec
@@ -23,33 +24,37 @@ class LocalVaultStorage(
     fun internalVaultRoot(): File = baseInternalDir.apply { mkdirs() }
 
     fun getDisplayLocation(settings: VaultSettings): String {
-        val treeUri = parseTreeUri(settings) ?: return "Stockage interne privé de Clouded"
+        if (settings.storageMode != StorageMode.SAF_FOLDER) {
+            return "Stockage interne privé de Clouded"
+        }
+        val treeUri = parseTreeUri(settings) ?: return "Aucun dossier externe sélectionné"
         val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
         return if (!docId.isNullOrBlank()) {
             val readable = docId.substringAfter(':', docId).ifBlank { docId }
-            "Dossier du téléphone : $readable"
+            "Dossier externe : $readable"
         } else {
-            "Dossier personnalisé du téléphone"
+            "Dossier externe personnalisé"
         }
     }
 
     suspend fun verifyStorage(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val treeUri = parseTreeUri(settings)
-            if (treeUri != null) {
+            if (settings.storageMode == StorageMode.SAF_FOLDER) {
+                val treeUri = parseTreeUri(settings)
+                    ?: throw IOException("Aucun dossier externe n'a encore été sélectionné.")
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
                 val backupDocId = ensureTreeDirectory(treeUri, rootDocId, BackupPathSpec.ROOT_FOLDER)
                 if (backupDocId == null) {
                     throw IOException("Impossible d'accéder ou de créer le dossier backup/ dans le répertoire choisi.")
                 }
-                "Dossier local accessible et prêt (${getDisplayLocation(settings)})."
+                "Dossier externe prêt (${getDisplayLocation(settings)})."
             } else {
                 val backupDir = File(internalVaultRoot(), BackupPathSpec.ROOT_FOLDER).apply { mkdirs() }
                 if (!backupDir.exists() || !backupDir.canWrite()) {
                     throw IOException("Impossible d'écrire dans le stockage interne de Clouded.")
                 }
                 val usableMb = backupDir.usableSpace / (1024L * 1024L)
-                "Stockage interne prêt · ${usableMb} Mo disponibles."
+                "Stockage interne prêt · $usableMb Mo disponibles."
             }
         }
     }
@@ -404,6 +409,7 @@ class LocalVaultStorage(
     }
 
     private fun parseTreeUri(settings: VaultSettings): Uri? {
+        if (settings.storageMode != StorageMode.SAF_FOLDER) return null
         if (settings.localTreeUri.isBlank()) return null
         return runCatching { Uri.parse(settings.localTreeUri) }
             .getOrNull()

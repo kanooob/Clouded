@@ -133,10 +133,15 @@ fun VaultExplorerScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    val isLocal = settings.storageMode == StorageMode.LOCAL
+                    val titleText = when (settings.storageMode) {
+                        StorageMode.LOCAL -> "Coffre interne"
+                        StorageMode.SAF_FOLDER -> "Coffre externe (SAF)"
+                        StorageMode.WEBDAV -> "Coffre WebDAV"
+                        StorageMode.S3_COMPATIBLE -> "Coffre S3"
+                    }
                     Column {
                         Text(
-                            text = if (isLocal) "Coffre local" else "Coffre distant",
+                            text = titleText,
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
@@ -183,10 +188,18 @@ fun VaultExplorerScreen(
 
                 when (val state = uiState) {
                     ExplorerUiState.Unconfigured -> {
+                        val (title, body) = when (settings.storageMode) {
+                            StorageMode.SAF_FOLDER -> "Dossier externe requis" to
+                                "Sélectionnez un dossier sur votre téléphone, carte SD ou clé USB pour explorer vos sauvegardes."
+                            StorageMode.S3_COMPATIBLE -> "Bucket S3 requis" to
+                                "Configurez l'endpoint, le bucket et les clés d'accès S3 pour explorer et gérer vos sauvegardes."
+                            else -> "Serveur WebDAV requis" to
+                                "Configurez l'URL et les identifiants de votre serveur WebDAV pour explorer et gérer vos sauvegardes distantes."
+                        }
                         ExplorerMessageCard(
                             icon = Icons.Rounded.CloudQueue,
-                            title = "Serveur WebDAV requis",
-                            body = "Configurez l'URL et les identifiants de votre serveur WebDAV pour explorer et gérer vos sauvegardes distantes.",
+                            title = title,
+                            body = body,
                             buttonLabel = "Ouvrir la configuration",
                             onAction = onOpenSettings,
                         )
@@ -203,10 +216,11 @@ fun VaultExplorerScreen(
                             ) {
                                 CircularProgressIndicator()
                                 Text(
-                                    text = if (settings.storageMode == StorageMode.LOCAL) {
-                                        "Lecture du stockage local…"
-                                    } else {
-                                        "Interrogation PROPFIND en cours…"
+                                    text = when (settings.storageMode) {
+                                        StorageMode.LOCAL -> "Lecture du coffre interne…"
+                                        StorageMode.SAF_FOLDER -> "Lecture du dossier externe…"
+                                        StorageMode.WEBDAV -> "Interrogation PROPFIND en cours…"
+                                        StorageMode.S3_COMPATIBLE -> "Interrogation ListObjectsV2 S3…"
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -230,10 +244,11 @@ fun VaultExplorerScreen(
                             ExplorerMessageCard(
                                 icon = Icons.Rounded.FolderOpen,
                                 title = "Coffre vide pour @${state.vaultUser}",
-                                body = if (settings.storageMode == StorageMode.LOCAL) {
-                                    "Aucune application n'a encore déposé de sauvegarde locale dans backup/${state.vaultUser}/android/."
-                                } else {
-                                    "Aucune application n'a encore synchronisé de sauvegarde dans backup/${state.vaultUser}/android/."
+                                body = when (settings.storageMode) {
+                                    StorageMode.LOCAL -> "Aucune application n'a encore déposé de sauvegarde dans le coffre interne backup/${state.vaultUser}/android/."
+                                    StorageMode.SAF_FOLDER -> "Aucune application n'a encore déposé de sauvegarde dans votre dossier externe backup/${state.vaultUser}/android/."
+                                    StorageMode.S3_COMPATIBLE -> "Aucun objet n'a encore été envoyé dans votre bucket S3 sous backup/${state.vaultUser}/android/."
+                                    StorageMode.WEBDAV -> "Aucune application n'a encore synchronisé de sauvegarde dans backup/${state.vaultUser}/android/."
                                 },
                                 buttonLabel = "Actualiser",
                                 onAction = { viewModel.refresh() },
@@ -281,10 +296,11 @@ fun VaultExplorerScreen(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Supprimer cette sauvegarde ?") },
             text = {
-                val storageLabel = if (settings.storageMode == StorageMode.LOCAL) {
-                    "du stockage local du téléphone"
-                } else {
-                    "du serveur WebDAV"
+                val storageLabel = when (settings.storageMode) {
+                    StorageMode.LOCAL -> "du stockage interne privé"
+                    StorageMode.SAF_FOLDER -> "du dossier externe sélectionné"
+                    StorageMode.S3_COMPATIBLE -> "du bucket S3"
+                    StorageMode.WEBDAV -> "du serveur WebDAV"
                 }
                 Text(
                     text = "Le fichier ${target.fileName} sera définitivement supprimé $storageLabel pour ${target.packageId}.",

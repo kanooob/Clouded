@@ -1,0 +1,263 @@
+package com.example.data.export
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import com.example.BuildConfig
+import com.example.data.local.AppPolicyEntity
+import com.example.data.local.BackupRecord
+import com.example.data.local.TransferDirection
+import com.example.data.local.TransferStatus
+import com.example.data.prefs.StorageMode
+import com.example.data.prefs.VaultSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+@Serializable
+data class CloudedJsonExport(
+    val format: String = "clouded_export",
+    val schemaVersion: Int = 1,
+    val appVersion: String = BuildConfig.VERSION_NAME,
+    val exportedAtMillis: Long,
+    val exportedAtIso: String,
+    val vaultUser: String,
+    val storageSummary: StorageExportSummary,
+    val summary: ExportMetricsSummary,
+    val transfers: List<TransferExportItem> = emptyList(),
+    val appPolicies: List<AppPolicyExportItem> = emptyList(),
+)
+
+@Serializable
+data class StorageExportSummary(
+    val activeMode: String,
+    val activeModeLabel: String,
+    val isConfigured: Boolean,
+    val wifiOnly: Boolean,
+    val autoApproveNewApps: Boolean,
+    val webDavUrl: String? = null,
+    val hasWebDavCredentials: Boolean = false,
+    val s3Endpoint: String? = null,
+    val s3Bucket: String? = null,
+    val s3Region: String? = null,
+    val s3Prefix: String? = null,
+    val s3ForcePathStyle: Boolean? = null,
+    val hasS3Credentials: Boolean = false,
+    val hasSafFolderConfigured: Boolean = false,
+)
+
+@Serializable
+data class ExportMetricsSummary(
+    val totalTransfers: Int,
+    val syncedCount: Int,
+    val pendingCount: Int,
+    val inProgressCount: Int,
+    val errorCount: Int,
+    val uploadsCount: Int,
+    val downloadsCount: Int,
+    val totalBytesTransferred: Long,
+    val totalAppPolicies: Int,
+)
+
+@Serializable
+data class TransferExportItem(
+    val id: Long,
+    val direction: String,
+    val status: String,
+    val fileName: String,
+    val callingPackage: String,
+    val appName: String,
+    val systemName: String,
+    val vaultUser: String,
+    val remotePath: String,
+    val fileSizeBytes: Long,
+    val timestampSeconds: Long,
+    val timestampIso: String,
+    val sha256: String? = null,
+    val errorMessage: String? = null,
+    val updatedAtMillis: Long,
+)
+
+@Serializable
+data class AppPolicyExportItem(
+    val packageName: String,
+    val appLabel: String,
+    val status: String,
+    val signingCertSha256: String? = null,
+    val scheduleFrequency: String,
+    val lastInteractionMillis: Long,
+    val lastAutoBackupAtMillis: Long? = null,
+    val lastRequestStatus: String? = null,
+    val securityAlertMessage: String? = null,
+)
+
+object JsonExportManager {
+
+    private val prettyJson = Json {
+        prettyPrint = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    fun suggestedFileName(prefix: String = "clouded-export"): String {
+        val formatter = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+        return "$prefix-${formatter.format(Date())}.json"
+    }
+
+    /**
+     * Génère le payload JSON structuré sans jamais exposer de mots de passe, clés S3 ou jetons IPC.
+     */
+    fun buildExportJson(
+        settings: VaultSettings,
+        transfers: List<BackupRecord>,
+        policies: List<AppPolicyEntity>,
+        includeTransfers: Boolean = true,
+        includePolicies: Boolean = true,
+    ): String {
+        val now = System.currentTimeMillis()
+        val exportTransfers = if (includeTransfers) {
+            transfers.map { record ->
+                TransferExportItem(
+                    id = record.id,
+                    direction = record.direction.name,
+                    status = record.status.name,
+                    fileName = record.fileName,
+                    callingPackage = record.callingPackage,
+                    appName = record.appName,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    remotePath = record.remotePath,
+                    fileSizeBytes = record.fileSizeBytes,
+                    timestampSeconds = record.timestampSeconds,
+                    timestampIso = formatIso(record.timestampSeconds * 1000L),
+                    sha256 = record.sha256,
+                    errorMessage = record.errorMessage,
+                    updatedAtMillis = record.updatedAtMillis,
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        val exportPolicies = if (includePolicies) {
+            policies.map { policy ->
+                AppPolicyExportItem(
+                    packageName = policy.packageName,
+                    appLabel = policy.appLabel,
+                    status = policy.status.name,
+                    signingCertSha256 = policy.signingCertSha256,
+                    scheduleFrequency = policy.scheduleFrequency.name,
+                    lastInteractionMillis = policy.lastInteractionMillis,
+                    lastAutoBackupAtMillis = policy.lastAutoBackupAtMillis,
+                    lastRequestStatus = policy.lastRequestStatus,
+                    securityAlertMessage = policy.securityAlertMessage,
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        val storageSummary = StorageExportSummary(
+            activeMode = settings.storageMode.name,
+            activeModeLabel = settings.storageMode.displayName,
+            isConfigured = settings.isStorageConfigured,
+            wifiOnly = settings.wifiOnly,
+            autoApproveNewApps = settings.autoApproveNewApps,
+            webDavUrl = settings.webDavUrl.takeIf { it.isNotBlank() },
+            hasWebDavCredentials = settings.username.isNotBlank() || settings.password.isNotBlank(),
+            s3Endpoint = settings.s3Endpoint.takeIf { it.isNotBlank() },
+            s3Bucket = settings.s3Bucket.takeIf { it.isNotBlank() },
+            s3Region = settings.s3Region.takeIf { settings.storageMode == StorageMode.S3_COMPATIBLE || settings.s3Endpoint.isNotBlank() },
+            s3Prefix = settings.s3Prefix.takeIf { it.isNotBlank() },
+            s3ForcePathStyle = if (settings.s3Endpoint.isNotBlank()) settings.s3ForcePathStyle else null,
+            hasS3Credentials = settings.s3AccessKey.isNotBlank() && settings.s3SecretKey.isNotBlank(),
+            hasSafFolderConfigured = settings.isSafConfigured,
+        )
+
+        val summary = ExportMetricsSummary(
+            totalTransfers = exportTransfers.size,
+            syncedCount = if (includeTransfers) transfers.count { it.status == TransferStatus.SYNCED } else 0,
+            pendingCount = if (includeTransfers) transfers.count { it.status == TransferStatus.PENDING } else 0,
+            inProgressCount = if (includeTransfers) transfers.count { it.status == TransferStatus.IN_PROGRESS } else 0,
+            errorCount = if (includeTransfers) transfers.count { it.status == TransferStatus.ERROR } else 0,
+            uploadsCount = if (includeTransfers) transfers.count { it.direction == TransferDirection.UPLOAD } else 0,
+            downloadsCount = if (includeTransfers) transfers.count { it.direction == TransferDirection.DOWNLOAD } else 0,
+            totalBytesTransferred = if (includeTransfers) transfers.sumOf { it.fileSizeBytes } else 0L,
+            totalAppPolicies = exportPolicies.size,
+        )
+
+        val payload = CloudedJsonExport(
+            exportedAtMillis = now,
+            exportedAtIso = formatIso(now),
+            vaultUser = settings.vaultUser,
+            storageSummary = storageSummary,
+            summary = summary,
+            transfers = exportTransfers,
+            appPolicies = exportPolicies,
+        )
+        return prettyJson.encodeToString(payload)
+    }
+
+    suspend fun writeJsonToUri(
+        context: Context,
+        destinationUri: Uri,
+        jsonContent: String,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val bytes = jsonContent.toByteArray(Charsets.UTF_8)
+            val stream = context.contentResolver.openOutputStream(destinationUri, "wt")
+                ?: throw IllegalStateException("Impossible d'ouvrir la destination choisie.")
+            stream.use { output ->
+                output.write(bytes)
+                output.flush()
+            }
+            bytes.size.toLong()
+        }
+    }
+
+    suspend fun createShareIntent(
+        context: Context,
+        jsonContent: String,
+        fileName: String = suggestedFileName(),
+    ): Result<Intent> = withContext(Dispatchers.IO) {
+        runCatching {
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            // Nettoyage des exports temporaires précédents
+            exportDir.listFiles()?.forEach { file ->
+                if (file.isFile && System.currentTimeMillis() - file.lastModified() > 24L * 60 * 60 * 1000L) {
+                    file.delete()
+                }
+            }
+            val safeName = if (fileName.endsWith(".json", ignoreCase = true)) fileName else "$fileName.json"
+            val tempFile = File(exportDir, safeName)
+            tempFile.writeText(jsonContent, Charsets.UTF_8)
+
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                tempFile,
+            )
+            Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Export Clouded ($safeName)")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+    }
+
+    private fun formatIso(epochMillis: Long): String {
+        val formatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return formatter.format(Date(epochMillis))
+    }
+}

@@ -12,6 +12,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.CloudedApplication
 import com.example.data.local.TransferStatus
+import com.example.data.prefs.StorageMode
 import com.example.domain.BackupPathSpec
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -29,6 +30,7 @@ class UploadWorker(
         val backupDao = app.container.database.backupDao()
         val settingsRepo = app.container.settingsRepository
         val webDavClient = app.container.webDavClient
+        val s3Client = app.container.s3StorageClient
 
         val record = backupDao.getById(recordId) ?: return Result.failure()
         val localPath = record.localPath
@@ -44,76 +46,118 @@ class UploadWorker(
         }
 
         val settings = settingsRepo.currentSettings()
-        if (settings.storageMode == com.example.data.prefs.StorageMode.LOCAL) {
-            val localSave = app.container.localVaultStorage.saveBackup(
-                settings = settings,
-                vaultUser = record.vaultUser,
-                systemName = record.systemName,
-                packageId = record.callingPackage,
-                fileName = record.fileName,
-                sourceFile = localFile,
-            )
-            return if (localSave.isSuccess) {
-                localFile.delete()
+        when (settings.storageMode) {
+            StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
+                val localSave = app.container.localVaultStorage.saveBackup(
+                    settings = settings,
+                    vaultUser = record.vaultUser,
+                    systemName = record.systemName,
+                    packageId = record.callingPackage,
+                    fileName = record.fileName,
+                    sourceFile = localFile,
+                )
+                return if (localSave.isSuccess) {
+                    localFile.delete()
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.SYNCED,
+                        errorMessage = null,
+                        localPath = null,
+                    )
+                    Result.success()
+                } else {
+                    val msg = localSave.exceptionOrNull()?.message ?: "Erreur d'écriture locale"
+                    handleTransferFailure(backupDao, recordId, localPath, msg)
+                }
+            }
+
+            StorageMode.S3_COMPATIBLE -> {
+                if (!settings.isS3Configured) {
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = "Stockage S3 non configuré.",
+                        localPath = localPath,
+                    )
+                    return Result.failure()
+                }
+
                 backupDao.updateTransferState(
                     id = recordId,
-                    status = TransferStatus.SYNCED,
+                    status = TransferStatus.IN_PROGRESS,
                     errorMessage = null,
-                    localPath = null,
+                    localPath = localPath,
                 )
-                Result.success()
-            } else {
-                val msg = localSave.exceptionOrNull()?.message ?: "Erreur d'écriture locale"
-                handleTransferFailure(backupDao, recordId, localPath, msg)
+
+                val uploadResult = s3Client.uploadFile(
+                    settings = settings,
+                    remoteRelativePath = record.remotePath,
+                    localFile = localFile,
+                )
+                return if (uploadResult.isSuccess) {
+                    localFile.delete()
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.SYNCED,
+                        errorMessage = null,
+                        localPath = null,
+                    )
+                    Result.success()
+                } else {
+                    val msg = uploadResult.exceptionOrNull()?.message ?: "Erreur lors de l'envoi S3"
+                    handleTransferFailure(backupDao, recordId, localPath, msg)
+                }
             }
-        }
 
-        if (!settings.isServerConfigured) {
-            backupDao.updateTransferState(
-                id = recordId,
-                status = TransferStatus.ERROR,
-                errorMessage = "Serveur WebDAV non configuré.",
-                localPath = localPath,
-            )
-            return Result.failure()
-        }
+            StorageMode.WEBDAV -> {
+                if (!settings.isServerConfigured) {
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = "Serveur WebDAV non configuré.",
+                        localPath = localPath,
+                    )
+                    return Result.failure()
+                }
 
-        backupDao.updateTransferState(
-            id = recordId,
-            status = TransferStatus.IN_PROGRESS,
-            errorMessage = null,
-            localPath = localPath,
-        )
+                backupDao.updateTransferState(
+                    id = recordId,
+                    status = TransferStatus.IN_PROGRESS,
+                    errorMessage = null,
+                    localPath = localPath,
+                )
 
-        val folderSegments = BackupPathSpec.buildRemoteFolderSegments(
-            vaultUser = record.vaultUser,
-            system = record.systemName,
-            packageId = record.callingPackage,
-        )
+                val folderSegments = BackupPathSpec.buildRemoteFolderSegments(
+                    vaultUser = record.vaultUser,
+                    system = record.systemName,
+                    packageId = record.callingPackage,
+                )
 
-        val mkcolResult = webDavClient.ensureDirectoryHierarchy(settings, folderSegments)
-        if (mkcolResult.isFailure) {
-            val msg = mkcolResult.exceptionOrNull()?.message ?: "Erreur MKCOL WebDAV"
-            return handleTransferFailure(backupDao, recordId, localPath, msg)
-        }
+                val mkcolResult = webDavClient.ensureDirectoryHierarchy(settings, folderSegments)
+                if (mkcolResult.isFailure) {
+                    val msg = mkcolResult.exceptionOrNull()?.message ?: "Erreur MKCOL WebDAV"
+                    return handleTransferFailure(backupDao, recordId, localPath, msg)
+                }
 
-        val uploadResult = webDavClient.uploadFile(
-            settings = settings,
-            remoteRelativePath = record.remotePath,
-            localFile = localFile,
-        )
-        return if (uploadResult.isSuccess) {
-            localFile.delete()
-            backupDao.updateTransferState(
-                id = recordId,
-                status = TransferStatus.SYNCED,
-                errorMessage = null,
-                localPath = null,
-            )
-            Result.success()
-        } else {
-            val msg = uploadResult.exceptionOrNull()?.message ?: "Erreur lors de l'envoi WebDAV"
-            handleTransferFailure(backupDao, recordId, localPath, msg)
+                val uploadResult = webDavClient.uploadFile(
+                    settings = settings,
+                    remoteRelativePath = record.remotePath,
+                    localFile = localFile,
+                )
+                return if (uploadResult.isSuccess) {
+                    localFile.delete()
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.SYNCED,
+                        errorMessage = null,
+                        localPath = null,
+                    )
+                    Result.success()
+                } else {
+                    val msg = uploadResult.exceptionOrNull()?.message ?: "Erreur lors de l'envoi WebDAV"
+                    handleTransferFailure(backupDao, recordId, localPath, msg)
+                }
+            }
         }
     }
 

@@ -47,7 +47,18 @@ class VaultExplorerViewModel(application: Application) : AndroidViewModel(applic
     init {
         viewModelScope.launch {
             settingsRepo.settings
-                .map { Triple(it.storageMode, it.localTreeUri, it.vaultUser to it.webDavUrl) }
+                .map {
+                    listOf(
+                        it.storageMode.name,
+                        it.localTreeUri,
+                        it.vaultUser,
+                        it.webDavUrl,
+                        it.s3Endpoint,
+                        it.s3Bucket,
+                        it.s3Region,
+                        it.s3Prefix,
+                    )
+                }
                 .distinctUntilChanged()
                 .collect {
                     refresh()
@@ -70,10 +81,11 @@ class VaultExplorerViewModel(application: Application) : AndroidViewModel(applic
                     vaultUser = currentSettings.vaultUser,
                 )
             } else {
-                val fallback = if (currentSettings.storageMode == StorageMode.LOCAL) {
-                    "Impossible de lire le stockage local du téléphone."
-                } else {
-                    "Impossible de joindre le serveur WebDAV."
+                val fallback = when (currentSettings.storageMode) {
+                    StorageMode.LOCAL -> "Impossible de lire le stockage interne."
+                    StorageMode.SAF_FOLDER -> "Impossible de lire le dossier externe choisi."
+                    StorageMode.WEBDAV -> "Impossible de joindre le serveur WebDAV."
+                    StorageMode.S3_COMPATIBLE -> "Impossible de joindre le bucket S3."
                 }
                 ExplorerUiState.Error(
                     result.exceptionOrNull()?.message ?: fallback,

@@ -3,4 +3,7 @@
     <cache-path
         name="restored_backups"
         path="restored/" />
+    <cache-path
+        name="json_exports"
+        path="exports/" />
 </paths>

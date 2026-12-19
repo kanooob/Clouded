@@ -24,7 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -85,6 +87,9 @@ import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
 import com.example.domain.BackupPathSpec
 import com.example.ipc.IpcSecurity
+import com.example.ui.components.JsonExportSheet
+import com.example.ui.components.S3ConfigForm
+import com.example.ui.components.StorageModeOptionTile
 import com.example.ui.theme.LocalVaultStatusColors
 import com.example.ui.util.Formatters
 import com.example.ui.viewmodel.ConnectionTestState
@@ -100,11 +105,13 @@ fun SettingsScreen(
     val testState by viewModel.connectionTest.collectAsStateWithLifecycle()
     val savedConfirmation by viewModel.savedConfirmation.collectAsStateWithLifecycle()
     val appPolicies by viewModel.appPolicies.collectAsStateWithLifecycle()
+    val allTransfers by viewModel.allTransfers.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var passwordVisible by remember { mutableStateOf(false) }
     var showDeveloperGuide by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -136,11 +143,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = if (draft.storageMode == StorageMode.LOCAL) {
-                                "Stockage local & sécurité IPC"
-                            } else {
-                                "Coffre WebDAV & sécurité IPC"
-                            },
+                            text = "${draft.storageMode.displayName} & sécurité IPC",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -169,22 +172,16 @@ fun SettingsScreen(
                 item {
                     SectionCard(
                         icon = Icons.Rounded.Storage,
-                        title = "Emplacement de stockage",
+                        title = "Moyens de stockage",
                     ) {
-                        NetworkConstraintOption(
-                            title = "Téléphone (stockage local)",
-                            subtitle = "Enregistre directement sur l'appareil, sans serveur ni connexion Wi-Fi.",
-                            selected = draft.storageMode == StorageMode.LOCAL,
-                            onClick = { viewModel.updateStorageMode(StorageMode.LOCAL) },
-                            tag = "settings_storage_local",
-                        )
-                        NetworkConstraintOption(
-                            title = "Serveur WebDAV (distant)",
-                            subtitle = "Synchronise vers votre NAS ou cloud WebDAV en arrière-plan.",
-                            selected = draft.storageMode == StorageMode.WEBDAV,
-                            onClick = { viewModel.updateStorageMode(StorageMode.WEBDAV) },
-                            tag = "settings_storage_webdav",
-                        )
+                        StorageMode.entries.forEach { mode ->
+                            StorageModeOptionTile(
+                                mode = mode,
+                                selected = draft.storageMode == mode,
+                                configured = draft.isModeConfigured(mode),
+                                onClick = { viewModel.updateStorageMode(mode) },
+                            )
+                        }
                     }
                 }
 
@@ -204,11 +201,12 @@ fun SettingsScreen(
                                 .testTag("settings_vault_user_input"),
                         )
                         val previewUser = BackupPathSpec.sanitizeUser(draft.vaultUser)
-                        val pathLabel = if (draft.storageMode == StorageMode.LOCAL) {
-                            "Chemin local : backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>"
+                        val pathPrefix = if (draft.storageMode == StorageMode.S3_COMPATIBLE && draft.s3Prefix.isNotBlank()) {
+                            "${draft.s3Prefix.trim('/')}/"
                         } else {
-                            "Chemin WebDAV : backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>"
+                            ""
                         }
+                        val pathLabel = "Chemin (${draft.storageMode.shortLabel}) : ${pathPrefix}backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>"
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -223,64 +221,45 @@ fun SettingsScreen(
                     }
                 }
 
-                if (draft.storageMode == StorageMode.LOCAL) {
-                    item {
-                        SectionCard(
-                            icon = Icons.Rounded.PhoneAndroid,
-                            title = "Stockage sur le téléphone",
-                        ) {
-                            Text(
-                                text = "Aucune permission de stockage large n'est demandée. Par défaut, les sauvegardes sont isolées dans le coffre privé interne de Clouded. Vous pouvez aussi choisir un dossier visible (ex: Documents/Clouded).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                                modifier = Modifier.fillMaxWidth(),
+                when (draft.storageMode) {
+                    StorageMode.LOCAL -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.PhoneAndroid,
+                                title = "Stockage interne privé",
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        text = "Dossier actif",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Text(
-                                        text = viewModel.getLocalDisplayLocation(draft),
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    )
-                                }
-                            }
+                                Text(
+                                    text = "Aucune permission de stockage n'est demandée. Les sauvegardes sont isolées dans le coffre privé interne de Clouded sur votre téléphone.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Button(
-                                    onClick = { folderPickerLauncher.launch(null) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("settings_pick_local_folder_button"),
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.FolderOpen,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Choisir un dossier")
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "Emplacement actif",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = viewModel.getLocalDisplayLocation(draft),
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                    }
                                 }
 
                                 OutlinedButton(
                                     onClick = viewModel::testConnection,
                                     enabled = testState !is ConnectionTestState.Testing,
                                     modifier = Modifier
-                                        .weight(1f)
+                                        .fillMaxWidth()
                                         .minimumInteractiveComponentSize()
                                         .testTag("settings_verify_local_button"),
                                 ) {
@@ -291,26 +270,128 @@ fun SettingsScreen(
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
                                     }
-                                    Text("Vérifier")
+                                    Text("Vérifier l'espace interne")
                                 }
-                            }
 
-                            if (draft.localTreeUri.isNotBlank()) {
-                                OutlinedButton(
-                                    onClick = { viewModel.updateLocalTreeUri("") },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("settings_reset_internal_folder_button"),
-                                ) {
-                                    Text("Revenir au stockage interne privé")
-                                }
+                                ConnectionStatusFeedback(testState = testState)
                             }
-
-                            ConnectionStatusFeedback(testState = testState)
                         }
                     }
-                } else {
+
+                    StorageMode.SAF_FOLDER -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.FolderOpen,
+                                title = "Dossier externe / Carte SD (SAF)",
+                            ) {
+                                Text(
+                                    text = "Choisissez un dossier via le sélecteur Android (Documents, carte SD, clé USB OTG ou dossier synchronisé par Syncthing, Drive ou Proton Drive). Aucune permission large requise.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "Dossier externe actif",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = viewModel.getLocalDisplayLocation(draft),
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Button(
+                                        onClick = { folderPickerLauncher.launch(null) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("settings_pick_local_folder_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Choisir un dossier")
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = viewModel::testConnection,
+                                        enabled = testState !is ConnectionTestState.Testing,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("settings_verify_local_button"),
+                                    ) {
+                                        if (testState is ConnectionTestState.Testing) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                        }
+                                        Text("Vérifier")
+                                    }
+                                }
+
+                                if (draft.localTreeUri.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.updateLocalTreeUri("") },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("settings_reset_internal_folder_button"),
+                                    ) {
+                                        Text("Dissocier et revenir au stockage interne")
+                                    }
+                                }
+
+                                ConnectionStatusFeedback(testState = testState)
+                            }
+                        }
+                    }
+
+                    StorageMode.S3_COMPATIBLE -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.CloudQueue,
+                                title = "Stockage objet S3 compatible",
+                            ) {
+                                S3ConfigForm(
+                                    draft = draft,
+                                    testState = testState,
+                                    onEndpointChange = viewModel::updateS3Endpoint,
+                                    onBucketChange = viewModel::updateS3Bucket,
+                                    onRegionChange = viewModel::updateS3Region,
+                                    onAccessKeyChange = viewModel::updateS3AccessKey,
+                                    onSecretKeyChange = viewModel::updateS3SecretKey,
+                                    onPrefixChange = viewModel::updateS3Prefix,
+                                    onForcePathStyleChange = viewModel::updateS3ForcePathStyle,
+                                    onTestConnection = viewModel::testConnection,
+                                    onSave = viewModel::saveSettings,
+                                )
+                                ConnectionStatusFeedback(testState = testState)
+                            }
+                        }
+                    }
+
+                    StorageMode.WEBDAV -> {
                     item {
                         SectionCard(
                             icon = Icons.Rounded.Dns,
@@ -428,6 +509,7 @@ fun SettingsScreen(
                         ConnectionStatusFeedback(testState = testState)
                         }
                     }
+                    }
                 }
 
                 item {
@@ -495,7 +577,7 @@ fun SettingsScreen(
                     }
                 }
 
-                if (draft.storageMode == StorageMode.WEBDAV) {
+                if (draft.storageMode.isRemote) {
                     item {
                         SectionCard(
                             icon = Icons.Rounded.Wifi,
@@ -515,6 +597,34 @@ fun SettingsScreen(
                                 onClick = { viewModel.updateWifiOnly(false) },
                                 tag = "settings_network_all",
                             )
+                        }
+                    }
+                }
+
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.DataObject,
+                        title = "Export JSON & portabilité",
+                    ) {
+                        Text(
+                            text = "Exportez l'historique des transferts, les métadonnées de stockage (sans mots de passe ni clés secrètes) et les règles des applications connectées au format JSON.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Button(
+                            onClick = { showExportSheet = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("settings_export_json_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DataObject,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Exporter les données en JSON")
                         }
                     }
                 }
@@ -590,6 +700,18 @@ fun SettingsScreen(
     if (showDeveloperGuide) {
         DeveloperGuideSheet(
             onDismiss = { showDeveloperGuide = false },
+        )
+    }
+
+    if (showExportSheet) {
+        JsonExportSheet(
+            settings = draft,
+            allTransfers = allTransfers,
+            filteredTransfers = allTransfers,
+            policies = appPolicies,
+            hasActiveFilter = false,
+            onDismiss = { showExportSheet = false },
+            onResultMessage = { viewModel.showFeedback(it) },
         )
     }
 }

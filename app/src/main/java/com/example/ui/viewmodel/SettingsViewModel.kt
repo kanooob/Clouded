@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.CloudedApplication
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
+import com.example.data.local.BackupRecord
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +30,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val backupRepo = container.backupRepository
     private val localVaultStorage = container.localVaultStorage
     private val webDavClient = container.webDavClient
+    private val s3StorageClient = container.s3StorageClient
 
     private val _draftSettings = MutableStateFlow(settingsRepo.currentSettings())
     val draftSettings: StateFlow<VaultSettings> = _draftSettings.asStateFlow()
@@ -46,6 +48,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             initialValue = emptyList(),
         )
 
+    val allTransfers: StateFlow<List<BackupRecord>> = backupRepo.observeAllTransfers()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList(),
+        )
+
     fun updateVaultUser(value: String) {
         _draftSettings.value = _draftSettings.value.copy(vaultUser = value)
     }
@@ -55,16 +64,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _draftSettings.value = updated
         settingsRepo.updateSettings(updated)
         _connectionTest.value = ConnectionTestState.Idle
-        _savedConfirmation.value = if (mode == StorageMode.LOCAL) {
-            "Stockage local sur le téléphone activé."
-        } else {
-            "Stockage distant WebDAV activé."
-        }
+        _savedConfirmation.value = "Mode activé : ${mode.displayName}."
     }
 
     fun updateLocalTreeUri(uriString: String) {
+        val targetMode = if (uriString.isBlank()) StorageMode.LOCAL else StorageMode.SAF_FOLDER
         val updated = _draftSettings.value.copy(
-            storageMode = StorageMode.LOCAL,
+            storageMode = targetMode,
             localTreeUri = uriString,
         )
         _draftSettings.value = updated
@@ -73,7 +79,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _savedConfirmation.value = if (uriString.isBlank()) {
             "Retour au stockage interne privé de Clouded."
         } else {
-            "Dossier du téléphone configuré."
+            "Dossier externe configuré avec succès."
         }
     }
 
@@ -92,6 +98,41 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun updatePassword(value: String) {
         _draftSettings.value = _draftSettings.value.copy(password = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3Endpoint(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3Endpoint = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3Bucket(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3Bucket = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3Region(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3Region = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3AccessKey(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3AccessKey = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3SecretKey(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3SecretKey = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3Prefix(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3Prefix = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateS3ForcePathStyle(enabled: Boolean) {
+        _draftSettings.value = _draftSettings.value.copy(s3ForcePathStyle = enabled)
         _connectionTest.value = ConnectionTestState.Idle
     }
 
@@ -121,10 +162,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _connectionTest.value = ConnectionTestState.Testing
             val saved = settingsRepo.currentSettings()
-            val result = if (saved.storageMode == StorageMode.LOCAL) {
-                localVaultStorage.verifyStorage(saved)
-            } else {
-                webDavClient.testConnection(saved)
+            val result = when (saved.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.verifyStorage(saved)
+                StorageMode.WEBDAV -> webDavClient.testConnection(saved)
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.testConnection(saved)
             }
             _connectionTest.value = if (result.isSuccess) {
                 ConnectionTestState.Success(result.getOrThrow())
@@ -174,6 +215,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             backupRepo.resetAppPairing(policy.packageName)
             _savedConfirmation.value = "Empreinte de ${policy.appLabel} réinitialisée."
         }
+    }
+
+    fun showFeedback(message: String) {
+        _savedConfirmation.value = message
     }
 
     fun clearSavedConfirmation() {

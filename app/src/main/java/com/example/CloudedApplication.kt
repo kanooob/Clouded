@@ -5,6 +5,7 @@ import com.example.data.BackupRepository
 import com.example.data.local.AppDatabase
 import com.example.data.local.LocalVaultStorage
 import com.example.data.prefs.VaultSettingsRepository
+import com.example.data.remote.S3StorageClient
 import com.example.data.remote.WebDavClient
 
 class AppContainer(application: Application) {
@@ -12,6 +13,7 @@ class AppContainer(application: Application) {
     val settingsRepository: VaultSettingsRepository by lazy { VaultSettingsRepository(application) }
     val localVaultStorage: LocalVaultStorage by lazy { LocalVaultStorage(application) }
     val webDavClient: WebDavClient by lazy { WebDavClient() }
+    val s3StorageClient: S3StorageClient by lazy { S3StorageClient() }
     val backupRepository: BackupRepository by lazy {
         BackupRepository(
             context = application,
@@ -19,6 +21,7 @@ class AppContainer(application: Application) {
             settingsRepository = settingsRepository,
             localVaultStorage = localVaultStorage,
             webDavClient = webDavClient,
+            s3StorageClient = s3StorageClient,
         )
     }
 }

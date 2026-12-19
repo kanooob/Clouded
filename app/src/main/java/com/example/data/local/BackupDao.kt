@@ -12,6 +12,12 @@ interface BackupDao {
     @Query("SELECT * FROM backup_records ORDER BY timestampSeconds DESC, id DESC")
     fun observeAllRecords(): Flow<List<BackupRecord>>
 
+    @Query("SELECT * FROM backup_records ORDER BY timestampSeconds DESC, id DESC")
+    suspend fun getAllRecords(): List<BackupRecord>
+
+    @Query("SELECT * FROM backup_records WHERE status = :status ORDER BY timestampSeconds DESC, id DESC")
+    suspend fun getRecordsByStatus(status: TransferStatus): List<BackupRecord>
+
     @Query("SELECT * FROM backup_records WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): BackupRecord?
 

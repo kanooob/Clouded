@@ -4,8 +4,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,63 +20,57 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.DataObject
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
-import com.example.data.local.BackupRecord
-import com.example.data.local.TransferDirection
-import com.example.data.local.TransferStatus
-import com.example.data.prefs.StorageMode
-import com.example.ui.theme.LocalVaultStatusColors
-import com.example.ui.util.Formatters
+import com.example.ui.components.JsonExportSheet
+import com.example.ui.components.StorageSwitcherSheet
+import com.example.ui.components.TransferRecordCard
+import com.example.ui.components.VaultOverviewBanner
 import com.example.ui.viewmodel.TransferFilter
 import com.example.ui.viewmodel.TransfersViewModel
 
@@ -91,6 +83,11 @@ fun TransfersScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    var showExportSheet by remember { mutableStateOf(false) }
+    var showStorageSwitcher by remember { mutableStateOf(false) }
+    var showClearSyncedDialog by remember { mutableStateOf(false) }
+    var showSearchBar by remember { mutableStateOf(false) }
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -119,13 +116,40 @@ fun TransfersScreen(
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = "Tableau des transferts",
+                            text = "Transferts · ${uiState.settings.storageMode.displayName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = {
+                            if (showSearchBar && uiState.searchQuery.isNotEmpty()) {
+                                viewModel.setSearchQuery("")
+                            }
+                            showSearchBar = !showSearchBar
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("transfers_search_toggle_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
+                            contentDescription = "Rechercher dans les transferts",
+                        )
+                    }
+                    IconButton(
+                        onClick = { showExportSheet = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("transfers_export_json_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DataObject,
+                            contentDescription = "Exporter les données en JSON",
+                        )
+                    }
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier
@@ -179,7 +203,8 @@ fun TransfersScreen(
                         syncedCount = uiState.syncedCount,
                         pendingCount = uiState.pendingOrActiveCount,
                         errorCount = uiState.errorCount,
-                        onConfigureClick = onOpenSettings,
+                        totalBytes = uiState.totalBytesTransferred,
+                        onStoragePillClick = { showStorageSwitcher = true },
                     )
                 }
 
@@ -187,11 +212,138 @@ fun TransfersScreen(
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        item {
+                            FilledTonalButton(
+                                onClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("quick_action_deposit"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.UploadFile,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Déposer")
+                            }
+                        }
+
+                        item {
+                            OutlinedButton(
+                                onClick = { showExportSheet = true },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("quick_action_export_json"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DataObject,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Export JSON")
+                            }
+                        }
+
+                        if (uiState.errorCount > 0) {
+                            item {
+                                Button(
+                                    onClick = { viewModel.retryAllErrors() },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("quick_action_retry_all"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Relancer (${uiState.errorCount})")
+                                }
+                            }
+                        }
+
+                        if (uiState.syncedCount > 0) {
+                            item {
+                                OutlinedButton(
+                                    onClick = { showClearSyncedDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("quick_action_clear_synced"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteSweep,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Nettoyer")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    AnimatedVisibility(visible = showSearchBar || uiState.searchQuery.isNotBlank()) {
+                        OutlinedTextField(
+                            value = uiState.searchQuery,
+                            onValueChange = viewModel::setSearchQuery,
+                            placeholder = { Text("Rechercher une app, un package ou un fichier…") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                )
+                            },
+                            trailingIcon = {
+                                if (uiState.searchQuery.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { viewModel.setSearchQuery("") },
+                                        modifier = Modifier.minimumInteractiveComponentSize(),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Effacer la recherche",
+                                        )
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .testTag("transfers_search_input"),
+                        )
+                    }
+                }
+
+                item {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         items(TransferFilter.entries) { filter ->
+                            val count = uiState.countFor(filter)
+                            val labelText = if (filter == TransferFilter.ALL || count > 0) {
+                                "${filter.label} ($count)"
+                            } else {
+                                filter.label
+                            }
                             FilterChip(
                                 selected = uiState.selectedFilter == filter,
                                 onClick = { viewModel.setFilter(filter) },
-                                label = { Text(filter.label) },
+                                label = { Text(labelText) },
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("filter_chip_${filter.name.lowercase()}"),
@@ -200,13 +352,49 @@ fun TransfersScreen(
                     }
                 }
 
+                if (uiState.records.isNotEmpty()) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${uiState.records.size} transfert(s) affiché(s)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(
+                                onClick = { viewModel.cycleSort() },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("transfers_sort_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sort,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Tri : ${uiState.selectedSort.label}")
+                            }
+                        }
+                    }
+                }
+
                 if (uiState.records.isEmpty()) {
                     item {
-                        EmptyTransfersCard(
-                            isStorageConfigured = uiState.settings.isStorageConfigured,
-                            onConfigureClick = onOpenSettings,
-                            onManualDepositClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
-                        )
+                        if (uiState.hasActiveFilterOrSearch && uiState.allRecords.isNotEmpty()) {
+                            NoSearchResultsCard(
+                                onResetFilters = { viewModel.clearFiltersAndSearch() },
+                            )
+                        } else {
+                            EmptyTransfersCard(
+                                isStorageConfigured = uiState.settings.isStorageConfigured,
+                                onConfigureClick = onOpenSettings,
+                                onManualDepositClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
+                            )
+                        }
                     }
                 } else {
                     items(uiState.records, key = { it.id }) { record ->
@@ -214,377 +402,113 @@ fun TransfersScreen(
                             record = record,
                             onRetry = { viewModel.retryTransfer(record.id) },
                             onDelete = { viewModel.deleteRecord(record) },
+                            onMessage = { viewModel.showMessage(it) },
                         )
                     }
                 }
 
                 item {
-                    Spacer(modifier = Modifier.height(72.dp))
+                    Spacer(modifier = Modifier.height(76.dp))
                 }
             }
         }
     }
+
+    if (showExportSheet) {
+        JsonExportSheet(
+            settings = uiState.settings,
+            allTransfers = uiState.allRecords,
+            filteredTransfers = uiState.records,
+            policies = uiState.policies,
+            hasActiveFilter = uiState.hasActiveFilterOrSearch,
+            onDismiss = { showExportSheet = false },
+            onResultMessage = { viewModel.showMessage(it) },
+        )
+    }
+
+    if (showStorageSwitcher) {
+        StorageSwitcherSheet(
+            settings = uiState.settings,
+            onSelectMode = { mode -> viewModel.switchStorageMode(mode) },
+            onOpenSettings = onOpenSettings,
+            onDismiss = { showStorageSwitcher = false },
+        )
+    }
+
+    if (showClearSyncedDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearSyncedDialog = false },
+            title = { Text("Nettoyer l'historique synchronisé ?") },
+            text = {
+                Text(
+                    text = "Les ${uiState.syncedCount} entrée(s) déjà synchronisée(s) seront retirées du journal local. Les fichiers sauvegardés dans votre coffre ne seront pas supprimés.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.clearSyncedHistory()
+                        showClearSyncedDialog = false
+                    },
+                    modifier = Modifier.testTag("confirm_clear_synced_button"),
+                ) {
+                    Text("Nettoyer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearSyncedDialog = false }) {
+                    Text("Annuler")
+                }
+            },
+        )
+    }
 }
 
 @Composable
-private fun VaultOverviewBanner(
-    vaultUser: String,
-    storageMode: StorageMode,
-    isConfigured: Boolean,
-    syncedCount: Int,
-    pendingCount: Int,
-    errorCount: Int,
-    onConfigureClick: () -> Unit,
+private fun NoSearchResultsCard(
+    onResetFilters: () -> Unit,
 ) {
     Card(
-        shape = RoundedCornerShape(22.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp),
-        ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_vault_hero_1797169826654),
-                contentDescription = "Coffre Clouded",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xCC0B1A2B),
-                                Color(0xE60F2942),
-                            ),
-                        ),
-                    ),
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text(
-                            text = "Profil @$vaultUser",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = Color.White,
-                        )
-                        Text(
-                            text = "backup/$vaultUser/android/…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFBAE6FD),
-                        )
-                    }
-
-                    Surface(
-                        onClick = onConfigureClick,
-                        shape = RoundedCornerShape(50),
-                        color = if (isConfigured) Color(0x3310B981) else Color(0x33F59E0B),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isConfigured) Color(0xFF34D399) else Color(0xFFFBBF24),
-                        ),
-                        modifier = Modifier.testTag("banner_server_status"),
-                    ) {
-                        val statusText = when {
-                            storageMode == StorageMode.LOCAL -> "Local actif"
-                            isConfigured -> "WebDAV actif"
-                            else -> "À configurer"
-                        }
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    MetricPill(
-                        label = "Synchronisés",
-                        value = syncedCount.toString(),
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricPill(
-                        label = "En file",
-                        value = pendingCount.toString(),
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricPill(
-                        label = "Erreurs",
-                        value = errorCount.toString(),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MetricPill(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0x33FFFFFF),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-        ) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleLarge,
-                color = Color.White,
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFFE2E8F0),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun TransferRecordCard(
-    record: BackupRecord,
-    onRetry: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val statusColors = LocalVaultStatusColors.current
-    val isUpload = record.direction == TransferDirection.UPLOAD
-
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("transfer_card_${record.id}"),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isUpload) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isUpload) Icons.Rounded.CloudUpload else Icons.Rounded.CloudDownload,
-                        contentDescription = if (isUpload) "Dépôt" else "Récupération",
-                        tint = if (isUpload) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        },
-                    )
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = record.appName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = record.callingPackage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                StatusBadge(status = record.status, statusColors = statusColors)
-            }
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = record.fileName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                )
-            }
-
-            AnimatedVisibility(visible = record.status == TransferStatus.IN_PROGRESS) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(4.dp)),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "${Formatters.formatBytes(record.fileSizeBytes)} · ${Formatters.formatUnixTimestamp(record.timestampSeconds)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("delete_transfer_${record.id}"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
-                        contentDescription = "Retirer de l'historique",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            if (record.status == TransferStatus.ERROR) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = record.errorMessage ?: "Erreur lors du transfert WebDAV.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            onClick = onRetry,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = Color.White,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("retry_transfer_${record.id}"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Réessayer")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusBadge(
-    status: TransferStatus,
-    statusColors: com.example.ui.theme.VaultStatusColors,
-) {
-    val (label, bg, fg, icon) = when (status) {
-        TransferStatus.PENDING -> Quad(
-            "En attente",
-            statusColors.pendingContainer,
-            statusColors.pending,
-            Icons.Rounded.HourglassTop,
-        )
-        TransferStatus.IN_PROGRESS -> Quad(
-            "En cours",
-            MaterialTheme.colorScheme.secondaryContainer,
-            MaterialTheme.colorScheme.secondary,
-            Icons.Rounded.Sync,
-        )
-        TransferStatus.SYNCED -> Quad(
-            "Synchronisé",
-            statusColors.syncedContainer,
-            statusColors.synced,
-            Icons.Rounded.CheckCircle,
-        )
-        TransferStatus.ERROR -> Quad(
-            "Erreur",
-            MaterialTheme.colorScheme.errorContainer,
-            MaterialTheme.colorScheme.error,
-            Icons.Rounded.ErrorOutline,
-        )
-    }
-
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = bg,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
             Icon(
-                imageVector = icon,
+                imageVector = Icons.Rounded.SearchOff,
                 contentDescription = null,
-                tint = fg,
-                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(40.dp),
             )
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = fg,
+                text = "Aucun résultat",
+                style = MaterialTheme.typography.titleLarge,
             )
+            Text(
+                text = "Aucun transfert ne correspond à vos filtres ou à votre recherche actuelle.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            OutlinedButton(
+                onClick = onResetFilters,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("reset_filters_button"),
+            ) {
+                Text("Réinitialiser les filtres")
+            }
         }
     }
 }
-
-private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
 private fun EmptyTransfersCard(
@@ -619,6 +543,7 @@ private fun EmptyTransfersCard(
                 text = "Les applications autorisées peuvent déposer ou restaurer leurs sauvegardes via les Intents Clouded, ou vous pouvez déposer un fichier manuellement.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -626,14 +551,18 @@ private fun EmptyTransfersCard(
                 if (!isStorageConfigured) {
                     Button(
                         onClick = onConfigureClick,
-                        modifier = Modifier.testTag("empty_configure_button"),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("empty_configure_button"),
                     ) {
                         Text("Configurer le stockage")
                     }
                 }
                 OutlinedButton(
                     onClick = onManualDepositClick,
-                    modifier = Modifier.testTag("empty_manual_deposit_button"),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("empty_manual_deposit_button"),
                 ) {
                     Text("Déposer un fichier")
                 }
