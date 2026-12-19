@@ -8,6 +8,7 @@ import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupRecord
+import com.example.data.local.BackupScheduleFrequency
 import com.example.data.local.LocalVaultStorage
 import com.example.data.local.TransferDirection
 import com.example.data.local.TransferStatus
@@ -16,6 +17,9 @@ import com.example.data.prefs.VaultSettingsRepository
 import com.example.data.remote.WebDavClient
 import com.example.data.remote.WebDavResource
 import com.example.domain.BackupPathSpec
+import com.example.ipc.BackupVaultContract
+import com.example.ipc.IpcSecurity
+import com.example.worker.BackupRequestWorker
 import com.example.worker.UploadWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +27,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.security.MessageDigest
 
 data class RemoteAppGroup(
     val packageId: String,
@@ -32,6 +37,33 @@ data class RemoteAppGroup(
 ) {
     val totalSizeBytes: Long get() = files.sumOf { it.sizeBytes }
 }
+
+sealed interface CallerAuthResult {
+    data class Allowed(val policy: AppPolicyEntity) : CallerAuthResult
+    data class PendingApproval(
+        val packageName: String,
+        val appLabel: String,
+        val signingCertSha256: String,
+    ) : CallerAuthResult
+    data class Denied(val message: String) : CallerAuthResult
+    data class SignatureMismatch(
+        val packageName: String,
+        val appLabel: String,
+        val expectedSha256: String,
+        val actualSha256: String,
+    ) : CallerAuthResult
+}
+
+data class FetchedBackup(
+    val file: File,
+    val sha256: String,
+    val sizeBytes: Long,
+    val timestampSeconds: Long,
+)
+
+class BackupNotFoundException(message: String) : IOException(message)
+class BackupSizeLimitException(message: String) : IOException(message)
+class BackupIntegrityException(message: String) : SecurityException(message)
 
 class BackupRepository(
     private val context: Context,
@@ -53,12 +85,90 @@ class BackupRepository(
 
     fun observeAppPolicies(): Flow<List<AppPolicyEntity>> = policyDao.observeAll()
 
-    suspend fun getOrRegisterPolicy(callingPackage: String, appLabel: String): AppPolicyEntity {
+    /**
+     * Vérifie l'identité et la signature d'une application appelante dans le respect du mode strict.
+     * - Si l'application est inconnue : crée la politique (`PENDING_APPROVAL` en mode strict,
+     *   ou `ALLOWED` avec empreinte épinglée si le mode permissif est activé explicitement).
+     * - Si l'application est déjà `ALLOWED` : vérifie que le certificat SHA-256 actif correspond
+     *   strictement à l'empreinte épinglée. En cas de divergence, bloque immédiatement et alerte.
+     */
+    suspend fun verifyCallerOrRegister(
+        callingPackage: String,
+        appLabel: String,
+    ): CallerAuthResult = withContext(Dispatchers.IO) {
+        if (!BackupPathSpec.isValidPackageId(callingPackage)) {
+            return@withContext CallerAuthResult.Denied("Identifiant de package invalide : $callingPackage")
+        }
+        val liveCert = IpcSecurity.computeSigningCertSha256(context, callingPackage)
+            ?: return@withContext CallerAuthResult.Denied(
+                "Impossible de vérifier la signature cryptographique de $callingPackage.",
+            )
+
+        val now = System.currentTimeMillis()
         val existing = policyDao.getByPackage(callingPackage)
         if (existing != null) {
-            policyDao.upsert(existing.copy(appLabel = appLabel, lastInteractionMillis = System.currentTimeMillis()))
-            return existing
+            when (existing.status) {
+                AppApprovalStatus.DENIED -> {
+                    return@withContext CallerAuthResult.Denied(
+                        "Application bloquée par Clouded ($callingPackage).",
+                    )
+                }
+                AppApprovalStatus.PENDING_APPROVAL -> {
+                    val autoApprove = settingsRepository.currentSettings().autoApproveNewApps
+                    return@withContext if (autoApprove) {
+                        val updated = existing.copy(
+                            appLabel = appLabel,
+                            status = AppApprovalStatus.ALLOWED,
+                            signingCertSha256 = liveCert,
+                            securityAlertMessage = null,
+                            lastInteractionMillis = now,
+                        )
+                        policyDao.upsert(updated)
+                        CallerAuthResult.Allowed(updated)
+                    } else {
+                        CallerAuthResult.PendingApproval(
+                            packageName = callingPackage,
+                            appLabel = appLabel,
+                            signingCertSha256 = liveCert,
+                        )
+                    }
+                }
+                AppApprovalStatus.ALLOWED -> {
+                    val pinned = existing.signingCertSha256
+                    if (pinned.isNullOrBlank()) {
+                        // Aucune empreinte enregistrée (impossible en v3 normal) -> repasser en validation
+                        return@withContext CallerAuthResult.PendingApproval(
+                            packageName = callingPackage,
+                            appLabel = appLabel,
+                            signingCertSha256 = liveCert,
+                        )
+                    }
+                    if (!IpcSecurity.constantTimeEquals(pinned, liveCert)) {
+                        val alert = "Alerte sécurité : la signature de $appLabel a changé. Transfert bloqué."
+                        policyDao.recordSecurityAlert(
+                            packageName = callingPackage,
+                            alert = alert,
+                            statusText = "Bloqué : signature différente (${IpcSecurity.formatFingerprintShort(liveCert)})",
+                            timestamp = now,
+                        )
+                        return@withContext CallerAuthResult.SignatureMismatch(
+                            packageName = callingPackage,
+                            appLabel = appLabel,
+                            expectedSha256 = pinned,
+                            actualSha256 = liveCert,
+                        )
+                    }
+                    val updated = existing.copy(
+                        appLabel = appLabel,
+                        securityAlertMessage = null,
+                        lastInteractionMillis = now,
+                    )
+                    policyDao.upsert(updated)
+                    return@withContext CallerAuthResult.Allowed(updated)
+                }
+            }
         }
+
         val autoApprove = settingsRepository.currentSettings().autoApproveNewApps
         val initialStatus = if (autoApprove) {
             AppApprovalStatus.ALLOWED
@@ -69,20 +179,145 @@ class BackupRepository(
             packageName = callingPackage,
             appLabel = appLabel,
             status = initialStatus,
-            lastInteractionMillis = System.currentTimeMillis(),
+            signingCertSha256 = if (autoApprove) liveCert else null,
+            lastInteractionMillis = now,
         )
         policyDao.upsert(created)
-        return created
+
+        if (autoApprove) {
+            CallerAuthResult.Allowed(created)
+        } else {
+            CallerAuthResult.PendingApproval(
+                packageName = callingPackage,
+                appLabel = appLabel,
+                signingCertSha256 = liveCert,
+            )
+        }
     }
 
-    suspend fun setAppApproval(packageName: String, appLabel: String, status: AppApprovalStatus) {
-        policyDao.upsert(
-            AppPolicyEntity(
+    /**
+     * Approuve et épingle le certificat SHA-256 actif de l'application appelante.
+     */
+    suspend fun setAppApproval(
+        packageName: String,
+        appLabel: String,
+        status: AppApprovalStatus,
+        pinnedCertSha256: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val effectiveCert = if (status == AppApprovalStatus.ALLOWED) {
+            pinnedCertSha256 ?: IpcSecurity.computeSigningCertSha256(context, packageName)
+        } else {
+            null
+        }
+        val existing = policyDao.getByPackage(packageName)
+        if (existing != null) {
+            policyDao.updateStatusAndCert(
                 packageName = packageName,
-                appLabel = appLabel,
                 status = status,
-                lastInteractionMillis = System.currentTimeMillis(),
-            ),
+                certSha256 = effectiveCert,
+                timestamp = System.currentTimeMillis(),
+            )
+            if (status == AppApprovalStatus.ALLOWED && !effectiveCert.isNullOrBlank()) {
+                BackupRequestWorker.schedule(context, packageName, existing.scheduleFrequency)
+            } else {
+                BackupRequestWorker.cancel(context, packageName)
+            }
+        } else {
+            policyDao.upsert(
+                AppPolicyEntity(
+                    packageName = packageName,
+                    appLabel = appLabel,
+                    status = status,
+                    signingCertSha256 = effectiveCert,
+                    lastInteractionMillis = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    /**
+     * Réinitialise l'appairage cryptographique d'une application (ex: clé debug changée).
+     * L'application repasse en attente de validation stricte au prochain appel.
+     */
+    suspend fun resetAppPairing(packageName: String) = withContext(Dispatchers.IO) {
+        BackupRequestWorker.cancel(context, packageName)
+        policyDao.resetPairing(
+            packageName = packageName,
+            statusText = "Empreinte réinitialisée — nouvelle validation requise.",
+        )
+    }
+
+    suspend fun updateAppSchedule(packageName: String, frequency: BackupScheduleFrequency) {
+        val existing = policyDao.getByPackage(packageName) ?: return
+        policyDao.updateScheduleFrequency(
+            packageName = packageName,
+            frequency = frequency,
+            timestamp = System.currentTimeMillis(),
+        )
+        if (existing.status == AppApprovalStatus.ALLOWED && !existing.signingCertSha256.isNullOrBlank()) {
+            BackupRequestWorker.schedule(context, packageName, frequency)
+        } else {
+            BackupRequestWorker.cancel(context, packageName)
+        }
+    }
+
+    suspend fun requestBackupNow(packageName: String): Result<String> = withContext(Dispatchers.IO) {
+        BackupRequestWorker.sendBackupRequest(
+            context = context,
+            policyDao = policyDao,
+            targetPackage = packageName,
+            reason = BackupVaultContract.REASON_MANUAL,
+        )
+    }
+
+    /**
+     * Valide et consomme de manière atomique un jeton de demande à usage unique (haché SHA-256)
+     * lié strictement au package vérifié et à son certificat de signature épinglé.
+     */
+    suspend fun verifyAndConsumeBackgroundToken(
+        verifiedCallerPackage: String,
+        rawToken: String,
+    ): AppPolicyEntity? = withContext(Dispatchers.IO) {
+        if (!BackupPathSpec.isValidPackageId(verifiedCallerPackage)) return@withContext null
+        val policy = policyDao.getByPackage(verifiedCallerPackage) ?: return@withContext null
+        if (policy.status != AppApprovalStatus.ALLOWED) return@withContext null
+
+        val pinnedCert = policy.signingCertSha256 ?: return@withContext null
+        val liveCert = IpcSecurity.computeSigningCertSha256(context, verifiedCallerPackage)
+            ?: return@withContext null
+        if (!IpcSecurity.constantTimeEquals(pinnedCert, liveCert)) {
+            policyDao.recordSecurityAlert(
+                packageName = verifiedCallerPackage,
+                alert = "Alerte sécurité : signature modifiée lors d'une réponse en arrière-plan.",
+                statusText = "Bloqué : signature différente",
+            )
+            return@withContext null
+        }
+
+        val tokenHash = IpcSecurity.sha256String(rawToken)
+        val storedHash = policy.pendingRequestTokenHash ?: return@withContext null
+        if (!IpcSecurity.constantTimeEquals(storedHash, tokenHash)) return@withContext null
+
+        val now = System.currentTimeMillis()
+        val consumedRows = policyDao.consumeTokenAtomic(
+            packageName = verifiedCallerPackage,
+            tokenHash = storedHash,
+            statusText = "Sauvegarde reçue, vérification en cours…",
+            now = now,
+        )
+        if (consumedRows == 1) policy else null
+    }
+
+    suspend fun recordAutoBackupResult(
+        packageName: String,
+        statusText: String,
+        completedAtMillis: Long?,
+    ) {
+        policyDao.updateAutoBackupResult(
+            packageName = packageName,
+            statusText = statusText,
+            completedAtMillis = completedAtMillis,
+            updatedAtMillis = System.currentTimeMillis(),
         )
     }
 
@@ -92,10 +327,24 @@ class BackupRepository(
         extraAppName: String?,
         extraExtension: String?,
         extraSystem: String?,
+        expectedSha256: String? = null,
+        verifyCallerOwnership: Boolean = true,
     ): Result<BackupRecord> = withContext(Dispatchers.IO) {
         runCatching {
             val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
             require(safePackage.isNotBlank()) { "Identifiant d'application appelante invalide." }
+
+            if (verifyCallerOwnership) {
+                IpcSecurity.validateCallerOwnedContentUri(context, sourceUri, callingPackage)
+                    .getOrThrow()
+            }
+
+            val normalizedExpectedSha = if (!expectedSha256.isNullOrBlank()) {
+                IpcSecurity.normalizeSha256(expectedSha256)
+                    ?: throw BackupIntegrityException("Empreinte EXTRA_SHA256 invalide (64 hex attendus).")
+            } else {
+                null
+            }
 
             val settings = settingsRepository.currentSettings()
             val timestampSeconds = System.currentTimeMillis() / 1000L
@@ -112,7 +361,26 @@ class BackupRepository(
             )
 
             val localFile = File(pendingUploadsDir, "${safePackage}_$generatedFileName")
-            val copiedBytes = copyUriToFile(sourceUri, localFile)
+            val (copiedBytes, computedSha256) = try {
+                copyUriToFileWithLimitAndSha256(
+                    uri = sourceUri,
+                    destination = localFile,
+                    maxBytes = BackupVaultContract.MAX_BACKUP_BYTES,
+                )
+            } catch (e: Exception) {
+                localFile.delete()
+                throw e
+            }
+
+            if (normalizedExpectedSha != null &&
+                !IpcSecurity.constantTimeEquals(normalizedExpectedSha, computedSha256)
+            ) {
+                localFile.delete()
+                throw BackupIntegrityException(
+                    "Vérification d'intégrité SHA-256 échouée : le fichier reçu est corrompu ou altéré.",
+                )
+            }
+
             val remotePath = BackupPathSpec.buildRemoteFilePath(
                 vaultUser = settings.vaultUser,
                 system = resolvedSystem,
@@ -132,6 +400,7 @@ class BackupRepository(
                 localPath = localFile.absolutePath,
                 fileSizeBytes = copiedBytes,
                 timestampSeconds = timestampSeconds,
+                sha256 = computedSha256,
             )
             val insertedId = backupDao.insert(record)
             if (settings.storageMode == StorageMode.LOCAL) {
@@ -239,6 +508,9 @@ class BackupRepository(
     ): Result<List<WebDavResource>> {
         val settings = settingsRepository.currentSettings()
         val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
+        if (safePackage.isBlank()) {
+            return Result.failure(IllegalArgumentException("Identifiant de package invalide."))
+        }
         val safeSystem = BackupPathSpec.sanitizeSystem(extraSystem)
         if (settings.storageMode == StorageMode.LOCAL) {
             return localVaultStorage.listBackups(
@@ -258,7 +530,7 @@ class BackupRepository(
         )
         return webDavClient.listDirectory(settings, remoteDir).map { resources ->
             resources
-                .filter { !it.isDirectory }
+                .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
                 .sortedByDescending {
                     BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L
                 }
@@ -269,28 +541,37 @@ class BackupRepository(
         callingPackage: String,
         extraSystem: String?,
         targetFilename: String?,
-    ): Result<File> {
+    ): Result<FetchedBackup> = withContext(Dispatchers.IO) {
         val settings = settingsRepository.currentSettings()
         if (!settings.isStorageConfigured) {
-            return Result.failure(IllegalStateException("Serveur WebDAV non configuré."))
+            return@withContext Result.failure(IllegalStateException("Stockage Clouded non configuré."))
         }
         val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
+        if (safePackage.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Identifiant de package invalide."))
+        }
         val safeSystem = BackupPathSpec.sanitizeSystem(extraSystem)
         val availableResult = listRemoteFilesForPackage(safePackage, safeSystem)
         if (availableResult.isFailure) {
-            return Result.failure(availableResult.exceptionOrNull()!!)
+            return@withContext Result.failure(availableResult.exceptionOrNull()!!)
         }
         val available = availableResult.getOrThrow()
         val chosen = if (!targetFilename.isNullOrBlank()) {
             if (!BackupPathSpec.isSafeFileName(targetFilename)) {
-                return Result.failure(IllegalArgumentException("Nom de fichier demandé invalide."))
+                return@withContext Result.failure(IllegalArgumentException("Nom de fichier demandé invalide."))
             }
             available.firstOrNull { it.name == targetFilename }
-                ?: return Result.failure(IOException("Sauvegarde introuvable : $targetFilename"))
+                ?: return@withContext Result.failure(
+                    BackupNotFoundException("Sauvegarde introuvable : $targetFilename"),
+                )
         } else {
             available.firstOrNull()
-                ?: return Result.failure(IOException("Aucune sauvegarde disponible pour $safePackage"))
+                ?: return@withContext Result.failure(
+                    BackupNotFoundException("Aucune sauvegarde disponible pour $safePackage"),
+                )
         }
+
+        cleanupStaleRestoredCache()
 
         val remotePath = BackupPathSpec.buildRemoteFilePath(
             vaultUser = settings.vaultUser,
@@ -333,8 +614,9 @@ class BackupRepository(
         } else {
             webDavClient.downloadFile(settings, remotePath, destinationFile)
         }
-        return if (downloadResult.isSuccess) {
+        return@withContext if (downloadResult.isSuccess) {
             val size = downloadResult.getOrDefault(destinationFile.length())
+            val sha256 = IpcSecurity.sha256File(destinationFile)
             backupDao.insert(
                 BackupRecord(
                     id = recordId,
@@ -349,9 +631,17 @@ class BackupRepository(
                     localPath = destinationFile.absolutePath,
                     fileSizeBytes = size,
                     timestampSeconds = timestampSeconds,
+                    sha256 = sha256,
                 ),
             )
-            Result.success(destinationFile)
+            Result.success(
+                FetchedBackup(
+                    file = destinationFile,
+                    sha256 = sha256,
+                    sizeBytes = size,
+                    timestampSeconds = timestampSeconds,
+                ),
+            )
         } else {
             val err = downloadResult.exceptionOrNull()?.message ?: "Échec du téléchargement"
             backupDao.updateTransferState(
@@ -479,24 +769,47 @@ class BackupRepository(
         }
     }
 
-    private fun copyUriToFile(uri: Uri, destination: File): Long {
+    private fun cleanupStaleRestoredCache() {
+        val cutoff = System.currentTimeMillis() - RESTORED_CACHE_TTL_MILLIS
+        runCatching {
+            restoredCacheDir.walkBottomUp().forEach { file ->
+                if (file.isFile && file.lastModified() < cutoff) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    private fun copyUriToFileWithLimitAndSha256(
+        uri: Uri,
+        destination: File,
+        maxBytes: Long,
+    ): Pair<Long, String> {
         destination.parentFile?.mkdirs()
         var total = 0L
+        val digest = MessageDigest.getInstance("SHA-256")
         val input = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Impossible d'ouvrir le flux source : $uri")
+            ?: throw IOException("Impossible d'ouvrir le flux source.")
         input.use { src ->
             destination.outputStream().use { dst ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
                     val count = src.read(buffer)
                     if (count <= 0) break
-                    dst.write(buffer, 0, count)
                     total += count
+                    if (total > maxBytes) {
+                        throw BackupSizeLimitException(
+                            "Taille maximale dépassée (${maxBytes / (1024 * 1024)} Mio).",
+                        )
+                    }
+                    digest.update(buffer, 0, count)
+                    dst.write(buffer, 0, count)
                 }
                 dst.flush()
             }
         }
-        return total
+        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+        return total to hex
     }
 
     private fun inferExtensionFromUri(uri: Uri): String? {
@@ -516,5 +829,9 @@ class BackupRepository(
         }
         val lastSeg = uri.lastPathSegment.orEmpty()
         return if (lastSeg.contains('.')) lastSeg.substringAfterLast('.').lowercase() else null
+    }
+
+    companion object {
+        private const val RESTORED_CACHE_TTL_MILLIS = 24 * 60 * 60 * 1000L
     }
 }

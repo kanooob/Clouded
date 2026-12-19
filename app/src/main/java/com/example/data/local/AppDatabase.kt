@@ -25,11 +25,19 @@ class Converters {
 
     @TypeConverter
     fun toApproval(value: String): AppApprovalStatus = AppApprovalStatus.valueOf(value)
+
+    @TypeConverter
+    fun fromScheduleFrequency(value: BackupScheduleFrequency): String = value.name
+
+    @TypeConverter
+    fun toScheduleFrequency(value: String): BackupScheduleFrequency =
+        runCatching { BackupScheduleFrequency.valueOf(value) }
+            .getOrDefault(BackupScheduleFrequency.MANUAL)
 }
 
 @Database(
     entities = [BackupRecord::class, AppPolicyEntity::class],
-    version = 1,
+    version = 3,
     exportSchema = false,
 )
 @TypeConverters(Converters::class)
@@ -43,7 +51,9 @@ abstract class AppDatabase : RoomDatabase() {
                 context.applicationContext,
                 AppDatabase::class.java,
                 "clouded_vault.db",
-            ).build()
+            )
+                .fallbackToDestructiveMigration(dropAllTables = true)
+                .build()
         }
     }
 }

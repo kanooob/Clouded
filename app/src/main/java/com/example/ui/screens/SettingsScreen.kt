@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -30,8 +32,11 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -76,9 +81,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
+import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
 import com.example.domain.BackupPathSpec
+import com.example.ipc.IpcSecurity
 import com.example.ui.theme.LocalVaultStatusColors
+import com.example.ui.util.Formatters
 import com.example.ui.viewmodel.ConnectionTestState
 import com.example.ui.viewmodel.SettingsViewModel
 
@@ -454,17 +462,32 @@ fun SettingsScreen(
                             )
                         }
 
-                        if (appPolicies.isNotEmpty()) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        Text(
+                            text = "Applications connectées & planification",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        if (appPolicies.isEmpty()) {
                             Text(
-                                text = "Applications connues",
-                                style = MaterialTheme.typography.labelLarge,
+                                text = "Aucune application enregistrée pour le moment. Dès qu'une app appelle REGISTER_APP ou dépose une première sauvegarde, vous pourrez choisir sa fréquence automatique ici.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        } else {
                             appPolicies.forEach { policy ->
-                                AppPolicyRow(
+                                AppPolicyCard(
                                     policy = policy,
-                                    onUpdate = { status ->
+                                    onUpdateStatus = { status ->
                                         viewModel.setAppPolicyStatus(policy, status)
+                                    },
+                                    onUpdateSchedule = { frequency ->
+                                        viewModel.updateAppSchedule(policy, frequency)
+                                    },
+                                    onRequestNow = {
+                                        viewModel.requestBackupNow(policy)
+                                    },
+                                    onResetPairing = {
+                                        viewModel.resetAppPairing(policy)
                                     },
                                 )
                             }
@@ -512,7 +535,7 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Actions : DEPOSIT_BACKUP · FETCH_BACKUP",
+                                text = "Protocole v3 : CONNECT · DEPOSIT · FETCH · REQUEST_BACKUP",
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.padding(10.dp),
                             )
@@ -549,11 +572,11 @@ fun SettingsScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = "Clouded v${BuildConfig.VERSION_NAME} (SemVer)",
+                                text = "Clouded v${BuildConfig.VERSION_NAME} (SimVer)",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "Incrément majeur 2.0.0 : changement d'identifiant d'application vers fr.galaxie.clouded (pensez à mettre à jour <queries> et setPackage dans les apps clientes).",
+                                text = "Incrément majeur 3.0.0 : protocole de transfert IPC v3 définitif sans rétro-compatibilité (restauration dès le 1er lancement en mode strict, authentification mutuelle par empreinte SHA-256 et PendingIntent immuable, jetons hachés à usage unique, intégrité SHA-256 et prompt IA intégré).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -663,39 +686,185 @@ private fun ConnectionStatusFeedback(testState: ConnectionTestState) {
 }
 
 @Composable
-private fun AppPolicyRow(
+private fun AppPolicyCard(
     policy: AppPolicyEntity,
-    onUpdate: (AppApprovalStatus) -> Unit,
+    onUpdateStatus: (AppApprovalStatus) -> Unit,
+    onUpdateSchedule: (BackupScheduleFrequency) -> Unit,
+    onRequestNow: () -> Unit,
+    onResetPairing: () -> Unit,
 ) {
-    Row(
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            1.dp,
+            if (!policy.securityAlertMessage.isNullOrBlank()) {
+                MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            },
+        ),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-            Text(
-                text = policy.appLabel,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-            )
-            Text(
-                text = policy.packageName,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(
-                selected = policy.status == AppApprovalStatus.ALLOWED,
-                onClick = { onUpdate(AppApprovalStatus.ALLOWED) },
-                label = { Text("Autorisée") },
-                modifier = Modifier.minimumInteractiveComponentSize(),
-            )
-            FilterChip(
-                selected = policy.status == AppApprovalStatus.DENIED,
-                onClick = { onUpdate(AppApprovalStatus.DENIED) },
-                label = { Text("Refusée") },
-                modifier = Modifier.minimumInteractiveComponentSize(),
-            )
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = policy.appLabel,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        text = policy.packageName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            tint = if (policy.signingCertSha256 != null) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "SHA-256 : ${IpcSecurity.formatFingerprintShort(policy.signingCertSha256)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = policy.status == AppApprovalStatus.ALLOWED,
+                        onClick = { onUpdateStatus(AppApprovalStatus.ALLOWED) },
+                        label = { Text("Autorisée") },
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    )
+                    FilterChip(
+                        selected = policy.status == AppApprovalStatus.DENIED,
+                        onClick = { onUpdateStatus(AppApprovalStatus.DENIED) },
+                        label = { Text("Refusée") },
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    )
+                }
+            }
+
+            if (!policy.securityAlertMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = policy.securityAlertMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+
+            if (policy.status == AppApprovalStatus.ALLOWED) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Fréquence des demandes par Clouded",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(BackupScheduleFrequency.entries) { frequency ->
+                        FilterChip(
+                            selected = policy.scheduleFrequency == frequency,
+                            onClick = { onUpdateSchedule(frequency) },
+                            label = { Text(frequency.label) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("schedule_chip_${policy.packageName}_${frequency.name.lowercase()}"),
+                        )
+                    }
+                }
+
+                val statusDetails = buildString {
+                    policy.lastRequestStatus?.let { append(it) }
+                    policy.lastAutoBackupAtMillis?.let { ms ->
+                        if (isNotEmpty()) append("\n")
+                        append("Dernière sauvegarde auto : ${Formatters.formatUnixTimestamp(ms / 1000L)}")
+                    }
+                }
+                if (statusDetails.isNotBlank()) {
+                    Text(
+                        text = statusDetails,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onRequestNow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("request_now_${policy.packageName}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Send,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Demander une sauvegarde maintenant")
+                }
+            }
+
+            if (policy.signingCertSha256 != null || !policy.securityAlertMessage.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = onResetPairing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("reset_pairing_${policy.packageName}"),
+                ) {
+                    Text("Réinitialiser l'empreinte (ré-appairer)")
+                }
+            }
         }
     }
 }

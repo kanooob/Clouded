@@ -4,6 +4,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <queries>
+        <intent>
+            <action android:name="fr.galaxie.clouded.ipc.v3.ACTION_REQUEST_BACKUP" />
+        </intent>
+    </queries>
+
     <application
         android:name=".CloudedApplication"
         android:allowBackup="true"
@@ -34,11 +40,20 @@
             android:label="@string/bridge_activity_label"
             android:theme="@style/Theme.Clouded.Translucent">
             <intent-filter>
-                <action android:name="com.backupvault.action.DEPOSIT_BACKUP" />
-                <action android:name="com.backupvault.action.FETCH_BACKUP" />
+                <action android:name="fr.galaxie.clouded.ipc.v3.ACTION_CONNECT" />
+                <action android:name="fr.galaxie.clouded.ipc.v3.ACTION_DEPOSIT" />
+                <action android:name="fr.galaxie.clouded.ipc.v3.ACTION_FETCH" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <receiver
+            android:name=".ipc.BackupDepositReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="fr.galaxie.clouded.ipc.v3.ACTION_BACKGROUND_DEPOSIT" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

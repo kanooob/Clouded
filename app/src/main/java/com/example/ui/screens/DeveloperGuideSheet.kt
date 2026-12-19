@@ -16,10 +16,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +59,10 @@ fun DeveloperGuideSheet(
     val clipboard = LocalClipboardManager.current
     var copiedBlockId by remember { mutableStateOf<String?>(null) }
 
+    val aiIntegrationPrompt = remember(cloudedPackage) {
+        CloudedIntegrationPrompt.build(cloudedPackage)
+    }
+
     val manifestSnippet = remember(cloudedPackage) {
         """
         <!-- AndroidManifest.xml de votre application -->
@@ -74,71 +80,100 @@ fun DeveloperGuideSheet(
                     android:name="android.support.FILE_PROVIDER_PATHS"
                     android:resource="@xml/file_paths" />
             </provider>
-        </application>
 
-        <!-- res/xml/file_paths.xml -->
-        <?xml version="1.0" encoding="utf-8"?>
-        <paths>
-            <cache-path name="backups" path="backups/" />
-            <files-path name="backup_files" path="backups/" />
-        </paths>
+            <receiver
+                android:name=".clouded.CloudedBackupRequestReceiver"
+                android:exported="true">
+                <intent-filter>
+                    <action android:name="${BackupVaultContract.ACTION_REQUEST_BACKUP}" />
+                </intent-filter>
+            </receiver>
+        </application>
+        """.trimIndent()
+    }
+
+    val firstLaunchFetchSnippet = remember(cloudedPackage) {
+        """
+        // Restauration dès le premier lancement (mode strict respecté)
+        val fetchIntent = Intent("${BackupVaultContract.ACTION_FETCH}").apply {
+            setPackage("$cloudedPackage")
+            putExtra("${BackupVaultContract.EXTRA_PROTOCOL_VERSION}", ${BackupVaultContract.PROTOCOL_VERSION})
+            putExtra("${BackupVaultContract.EXTRA_APP_NAME}", "mon_app")
+            putExtra("${BackupVaultContract.EXTRA_SYSTEM}", "android")
+            putExtra("${BackupVaultContract.EXTRA_INCLUDE_BACKUP_LIST}", true)
+        }
+        fetchLauncher.launch(fetchIntent)
+
+        // Dans le callback ActivityResult :
+        if (result.resultCode == Activity.RESULT_OK) {
+            val cert = result.data?.getStringExtra("${BackupVaultContract.EXTRA_CLOUDED_CERT_SHA256}")
+            // Épingler cert localement (SharedPreferences / DataStore)
+            val hasBackup = result.data?.getBooleanExtra("${BackupVaultContract.EXTRA_HAS_BACKUP}", false) == true
+            if (hasBackup) {
+                val uri = result.data?.data ?: return@registerForActivityResult
+                val expectedSha = result.data?.getStringExtra("${BackupVaultContract.EXTRA_SHA256}")
+                // Copier uri et vérifier son SHA-256 avant de restaurer
+            }
+            // Si hasBackup == false : appairage réussi, premier lancement vierge !
+        } else {
+            val code = result.data?.getStringExtra("${BackupVaultContract.EXTRA_ERROR_CODE}")
+            val err = result.data?.getStringExtra("${BackupVaultContract.EXTRA_ERROR}")
+        }
         """.trimIndent()
     }
 
     val depositSnippet = remember(cloudedPackage) {
         """
-        // 1. Déclarer le launcher (obligatoire pour callingPackage)
-        val depositLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { result ->
-            if (result.resultCode == Activity.RESULT_OK) {
-                val remoteName = result.data?.getStringExtra("${BackupVaultContract.EXTRA_FILENAME}")
-                // Ex: 1734098210-mon_app.zip
-            } else {
-                val error = result.data?.getStringExtra("${BackupVaultContract.EXTRA_ERROR}")
-            }
-        }
-
-        // 2. Envoyer le fichier via FileProvider
+        // Envoyer une sauvegarde avec contrôle d'intégrité SHA-256
         val uri = FileProvider.getUriForFile(context, "${'$'}{context.packageName}.fileprovider", backupFile)
-        val intent = Intent("${BackupVaultContract.ACTION_DEPOSIT_BACKUP}").apply {
+        val intent = Intent("${BackupVaultContract.ACTION_DEPOSIT}").apply {
             setPackage("$cloudedPackage")
+            putExtra("${BackupVaultContract.EXTRA_PROTOCOL_VERSION}", ${BackupVaultContract.PROTOCOL_VERSION})
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra("${BackupVaultContract.EXTRA_APP_NAME}", "mon_app")
             putExtra("${BackupVaultContract.EXTRA_EXTENSION}", "zip")
             putExtra("${BackupVaultContract.EXTRA_SYSTEM}", "android")
+            putExtra("${BackupVaultContract.EXTRA_SHA256}", sha256File(backupFile))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         depositLauncher.launch(intent)
         """.trimIndent()
     }
 
-    val fetchSnippet = remember(cloudedPackage) {
+    val autoRequestSnippet = remember(cloudedPackage) {
         """
-        // Lister ou récupérer la dernière sauvegarde (ou un fichier ciblé)
-        val fetchLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { result ->
-            if (result.resultCode == Activity.RESULT_OK) {
-                val list = result.data?.getStringArrayListExtra("${BackupVaultContract.EXTRA_BACKUP_LIST}")
-                val restoredUri = result.data?.data
-                restoredUri?.let { uri ->
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        // Copier vers votre fichier local restauré
-                    }
-                }
-            }
-        }
-
-        val fetchIntent = Intent("${BackupVaultContract.ACTION_FETCH_BACKUP}").apply {
+        // A. Appairage léger optionnel (sinon fait au premier FETCH ou DEPOSIT)
+        val connectIntent = Intent("${BackupVaultContract.ACTION_CONNECT}").apply {
             setPackage("$cloudedPackage")
-            putExtra("${BackupVaultContract.EXTRA_SYSTEM}", "android")
-            // Optionnel : true pour lister sans télécharger
-            // putExtra("${BackupVaultContract.EXTRA_LIST_ONLY}", true)
-            // Optionnel : fichier précis (sinon le plus récent)
-            // putExtra("${BackupVaultContract.EXTRA_TARGET_FILENAME}", "1734098210-mon_app.zip")
+            putExtra("${BackupVaultContract.EXTRA_PROTOCOL_VERSION}", ${BackupVaultContract.PROTOCOL_VERSION})
+            putExtra("${BackupVaultContract.EXTRA_APP_NAME}", "mon_app")
         }
-        fetchLauncher.launch(fetchIntent)
+        connectLauncher.launch(connectIntent)
+
+        // B. Répondre à ACTION_REQUEST_BACKUP (authentification mutuelle API 24–36)
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != "${BackupVaultContract.ACTION_REQUEST_BACKUP}") return
+            if (intent.getIntExtra("${BackupVaultContract.EXTRA_PROTOCOL_VERSION}", -1) != ${BackupVaultContract.PROTOCOL_VERSION}) return
+            val cloudedProof = IntentCompat.getParcelableExtra(intent, "${BackupVaultContract.EXTRA_CLOUDED_PROOF}", PendingIntent::class.java) ?: return
+            if (cloudedProof.creatorPackage != "$cloudedPackage") return
+            // Vérifier aussi que le certificat SHA-256 actif de $cloudedPackage == empreinte épinglée
+            val token = intent.getStringExtra("${BackupVaultContract.EXTRA_REQUEST_TOKEN}") ?: return
+
+            val callerProof = PendingIntent.getBroadcast(context, 0, Intent(), PendingIntent.FLAG_IMMUTABLE)
+            val uri = FileProvider.getUriForFile(context, "${'$'}{context.packageName}.fileprovider", backupFile)
+            val reply = Intent("${BackupVaultContract.ACTION_BACKGROUND_DEPOSIT}").apply {
+                setPackage("$cloudedPackage")
+                putExtra("${BackupVaultContract.EXTRA_PROTOCOL_VERSION}", ${BackupVaultContract.PROTOCOL_VERSION})
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra("${BackupVaultContract.EXTRA_CALLER_PROOF}", callerProof)
+                putExtra("${BackupVaultContract.EXTRA_REQUEST_TOKEN}", token)
+                putExtra("${BackupVaultContract.EXTRA_APP_NAME}", "mon_app")
+                putExtra("${BackupVaultContract.EXTRA_EXTENSION}", "zip")
+                putExtra("${BackupVaultContract.EXTRA_SHA256}", sha256File(backupFile))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.sendBroadcast(reply)
+        }
         """.trimIndent()
     }
 
@@ -168,7 +203,7 @@ fun DeveloperGuideSheet(
                         )
                         Column {
                             Text(
-                                text = "Guide développeur IPC",
+                                text = "Guide d'intégration IPC v${BackupVaultContract.PROTOCOL_VERSION}",
                                 style = MaterialTheme.typography.titleLarge,
                             )
                             Text(
@@ -189,17 +224,49 @@ fun DeveloperGuideSheet(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Permettez à n'importe quelle application Android de déposer et restaurer ses sauvegardes via Clouded (stockage local sur le téléphone ou WebDAV, sans rien changer côté app cliente).",
+                    text = "Protocole définitif v${BackupVaultContract.PROTOCOL_VERSION} avec authentification mutuelle (signatures SHA-256 épinglées, PendingIntent immuable, mode strict, intégrité SHA-256).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(aiIntegrationPrompt))
+                        copiedBlockId = "ai_prompt"
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_ai_integration_prompt_button"),
+                ) {
+                    Icon(
+                        imageVector = if (copiedBlockId == "ai_prompt") {
+                            Icons.Rounded.Check
+                        } else {
+                            Icons.Rounded.AutoAwesome
+                        },
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (copiedBlockId == "ai_prompt") {
+                            "Prompt copié dans le presse-papier !"
+                        } else {
+                            "Copier un prompt pour l'intégrer facilement"
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
             }
 
             item {
                 GuideStepBlock(
                     stepNumber = "1",
-                    title = "Déclarer la visibilité et FileProvider",
-                    description = "Sur Android 11+, ajoutez <queries> pour voir Clouded, ainsi qu'un FileProvider pour partager vos fichiers sans permission de stockage.",
+                    title = "Manifeste, FileProvider et Receiver",
+                    description = "Sur Android 11+, déclarez <queries> pour Clouded, un FileProvider privé (aucune permission de stockage) et le récepteur ACTION_REQUEST_BACKUP.",
                     code = manifestSnippet,
                     copied = copiedBlockId == "manifest",
                     onCopy = {
@@ -213,8 +280,23 @@ fun DeveloperGuideSheet(
             item {
                 GuideStepBlock(
                     stepNumber = "2",
-                    title = "Déposer une sauvegarde (DEPOSIT_BACKUP)",
-                    description = "Lancez l'Intent via ActivityResultLauncher (obligatoire pour que Clouded vérifie votre callingPackage) avec l'Uri en lecture seule.",
+                    title = "Récupérer dès le 1er lancement (FETCH)",
+                    description = "En mode strict, Clouded affiche la validation avec l'empreinte SHA-256 puis renvoie immédiatement la sauvegarde (ou EXTRA_HAS_BACKUP = false si vierge).",
+                    code = firstLaunchFetchSnippet,
+                    copied = copiedBlockId == "fetch",
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(firstLaunchFetchSnippet))
+                        copiedBlockId = "fetch"
+                    },
+                    copyTag = "copy_fetch_snippet",
+                )
+            }
+
+            item {
+                GuideStepBlock(
+                    stepNumber = "3",
+                    title = "Envoyer une sauvegarde (DEPOSIT)",
+                    description = "Transmettez l'URI FileProvider en lecture seule avec EXTRA_SHA256 pour un contrôle d'intégrité garanti côté Clouded.",
                     code = depositSnippet,
                     copied = copiedBlockId == "deposit",
                     onCopy = {
@@ -227,16 +309,16 @@ fun DeveloperGuideSheet(
 
             item {
                 GuideStepBlock(
-                    stepNumber = "3",
-                    title = "Lister ou restaurer (FETCH_BACKUP)",
-                    description = "Récupérez automatiquement la dernière sauvegarde ou listez les versions disponibles avec EXTRA_LIST_ONLY = true.",
-                    code = fetchSnippet,
-                    copied = copiedBlockId == "fetch",
+                    stepNumber = "4",
+                    title = "Répondre aux demandes Clouded",
+                    description = "Vérifiez le PendingIntent Clouded et le certificat épinglé avant de renvoyer le fichier via ACTION_BACKGROUND_DEPOSIT (jeton à usage unique).",
+                    code = autoRequestSnippet,
+                    copied = copiedBlockId == "auto_request",
                     onCopy = {
-                        clipboard.setText(AnnotatedString(fetchSnippet))
-                        copiedBlockId = "fetch"
+                        clipboard.setText(AnnotatedString(autoRequestSnippet))
+                        copiedBlockId = "auto_request"
                     },
-                    copyTag = "copy_fetch_snippet",
+                    copyTag = "copy_auto_request_snippet",
                 )
             }
 
@@ -262,7 +344,7 @@ fun DeveloperGuideSheet(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "Isolation & Stockage (Local / WebDAV)",
+                                text = "Isolation & Sécurité définitive (v${BackupVaultContract.PROTOCOL_VERSION})",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                         }
@@ -272,7 +354,7 @@ fun DeveloperGuideSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            text = "backup/[utilisateur]/[système]/[package_appelant]/[unix_ts]-[app].[ext]",
+                            text = "backup/[utilisateur]/[système]/[package_vérifié]/[unix_ts]-[app].[ext]",
                             style = MaterialTheme.typography.labelSmall,
                         )
                         HorizontalDivider(
@@ -280,7 +362,7 @@ fun DeveloperGuideSheet(
                             color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
                         )
                         Text(
-                            text = "Retours : Activity.RESULT_OK (EXTRA_FILENAME / data Uri / EXTRA_BACKUP_LIST) ou RESULT_CANCELED (EXTRA_ERROR).",
+                            text = "Erreurs normalisées : EXTRA_ERROR_CODE (SIGNATURE_MISMATCH, ACCESS_DENIED, PROTOCOL_MISMATCH, INVALID_URI, INTEGRITY_FAILED, etc.).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

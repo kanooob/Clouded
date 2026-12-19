@@ -146,6 +146,36 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateAppSchedule(
+        policy: AppPolicyEntity,
+        frequency: com.example.data.local.BackupScheduleFrequency,
+    ) {
+        viewModelScope.launch {
+            backupRepo.updateAppSchedule(policy.packageName, frequency)
+            _savedConfirmation.value = if (frequency == com.example.data.local.BackupScheduleFrequency.MANUAL) {
+                "Planification automatique désactivée pour ${policy.appLabel}."
+            } else {
+                "Clouded demandera une sauvegarde à ${policy.appLabel} (${frequency.label})."
+            }
+        }
+    }
+
+    fun requestBackupNow(policy: AppPolicyEntity) {
+        viewModelScope.launch {
+            val result = backupRepo.requestBackupNow(policy.packageName)
+            _savedConfirmation.value = result.getOrElse {
+                it.message ?: "Impossible d'envoyer la demande à ${policy.appLabel}."
+            }
+        }
+    }
+
+    fun resetAppPairing(policy: AppPolicyEntity) {
+        viewModelScope.launch {
+            backupRepo.resetAppPairing(policy.packageName)
+            _savedConfirmation.value = "Empreinte de ${policy.appLabel} réinitialisée."
+        }
+    }
+
     fun clearSavedConfirmation() {
         _savedConfirmation.value = null
     }

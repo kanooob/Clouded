@@ -1,6 +1,7 @@
 package com.example.ipc
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -43,6 +45,10 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.BuildConfig
 import com.example.CloudedApplication
+import com.example.data.BackupIntegrityException
+import com.example.data.BackupNotFoundException
+import com.example.data.BackupSizeLimitException
+import com.example.data.CallerAuthResult
 import com.example.data.local.AppApprovalStatus
 import com.example.ui.theme.CloudedTheme
 import kotlinx.coroutines.launch
@@ -55,6 +61,8 @@ class BackupBridgeActivity : ComponentActivity() {
         data class AwaitingApproval(
             val callerPackage: String,
             val appLabel: String,
+            val signingCertSha256: String,
+            val requestedActionLabel: String,
         ) : BridgeUiState
     }
 
@@ -63,17 +71,41 @@ class BackupBridgeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val callerPackage = callingPackage ?: callingActivity?.packageName
+        val callerPackage = callingPackage
         if (callerPackage.isNullOrBlank()) {
-            finishWithError("Appelant non identifiable : utilisez startActivityForResult / ActivityResultLauncher.")
+            finishWithError(
+                code = BackupVaultContract.ERROR_CALLER_UNVERIFIED,
+                message = "Appelant non identifiable : lancez l'Intent via ActivityResultLauncher / startActivityForResult.",
+            )
+            return
+        }
+        val activityPkg = callingActivity?.packageName
+        if (!activityPkg.isNullOrBlank() && activityPkg != callerPackage) {
+            finishWithError(
+                code = BackupVaultContract.ERROR_CALLER_UNVERIFIED,
+                message = "Incohérence d'identité entre callingPackage et callingActivity.",
+            )
             return
         }
 
         val action = intent?.action
-        if (action != BackupVaultContract.ACTION_DEPOSIT_BACKUP &&
-            action != BackupVaultContract.ACTION_FETCH_BACKUP
+        if (action != BackupVaultContract.ACTION_CONNECT &&
+            action != BackupVaultContract.ACTION_DEPOSIT &&
+            action != BackupVaultContract.ACTION_FETCH
         ) {
-            finishWithError("Action d'Intent non supportée : $action")
+            finishWithError(
+                code = BackupVaultContract.ERROR_UNSUPPORTED_ACTION,
+                message = "Action IPC v3 non supportée : $action",
+            )
+            return
+        }
+
+        val protocolVersion = intent?.getIntExtra(BackupVaultContract.EXTRA_PROTOCOL_VERSION, -1) ?: -1
+        if (protocolVersion != BackupVaultContract.PROTOCOL_VERSION) {
+            finishWithError(
+                code = BackupVaultContract.ERROR_PROTOCOL_MISMATCH,
+                message = "Protocole Clouded v${BackupVaultContract.PROTOCOL_VERSION} requis (reçu : $protocolVersion).",
+            )
             return
         }
 
@@ -81,7 +113,7 @@ class BackupBridgeActivity : ComponentActivity() {
             CloudedTheme {
                 when (val state = uiState) {
                     BridgeUiState.Processing -> {
-                        if (action == BackupVaultContract.ACTION_FETCH_BACKUP) {
+                        if (action == BackupVaultContract.ACTION_FETCH) {
                             Box(
                                 modifier = Modifier.fillMaxSize(),
                                 contentAlignment = Alignment.Center,
@@ -114,6 +146,8 @@ class BackupBridgeActivity : ComponentActivity() {
                         ApprovalPromptDialog(
                             callerPackage = state.callerPackage,
                             appLabel = state.appLabel,
+                            signingCertSha256 = state.signingCertSha256,
+                            requestedActionLabel = state.requestedActionLabel,
                             onApprove = {
                                 lifecycleScope.launch {
                                     val repo = (application as CloudedApplication).container.backupRepository
@@ -121,6 +155,7 @@ class BackupBridgeActivity : ComponentActivity() {
                                         packageName = state.callerPackage,
                                         appLabel = state.appLabel,
                                         status = AppApprovalStatus.ALLOWED,
+                                        pinnedCertSha256 = state.signingCertSha256,
                                     )
                                     uiState = BridgeUiState.Processing
                                     dispatchAction(state.callerPackage)
@@ -134,7 +169,10 @@ class BackupBridgeActivity : ComponentActivity() {
                                         appLabel = state.appLabel,
                                         status = AppApprovalStatus.DENIED,
                                     )
-                                    finishWithError("Accès refusé par l'utilisateur pour ${state.callerPackage}.")
+                                    finishWithError(
+                                        code = BackupVaultContract.ERROR_ACCESS_DENIED,
+                                        message = "Accès refusé par l'utilisateur pour ${state.callerPackage}.",
+                                    )
                                 }
                             },
                         )
@@ -149,32 +187,75 @@ class BackupBridgeActivity : ComponentActivity() {
                 ?.takeIf { it.isNotBlank() }
                 ?: repo.resolveInstalledAppLabel(callerPackage)
 
-            val policy = repo.getOrRegisterPolicy(callerPackage, appLabel)
-            when (policy.status) {
-                AppApprovalStatus.ALLOWED -> dispatchAction(callerPackage)
-                AppApprovalStatus.DENIED -> finishWithError("Application bloquée par Clouded ($callerPackage).")
-                AppApprovalStatus.PENDING_APPROVAL -> {
+            when (val auth = repo.verifyCallerOrRegister(callerPackage, appLabel)) {
+                is CallerAuthResult.Allowed -> dispatchAction(callerPackage)
+                is CallerAuthResult.Denied -> finishWithError(
+                    code = BackupVaultContract.ERROR_ACCESS_DENIED,
+                    message = auth.message,
+                )
+                is CallerAuthResult.SignatureMismatch -> finishWithError(
+                    code = BackupVaultContract.ERROR_SIGNATURE_MISMATCH,
+                    message = "Alerte sécurité : la signature de ${auth.appLabel} ne correspond plus à l'empreinte épinglée.",
+                )
+                is CallerAuthResult.PendingApproval -> {
                     uiState = BridgeUiState.AwaitingApproval(
-                        callerPackage = callerPackage,
-                        appLabel = appLabel,
+                        callerPackage = auth.packageName,
+                        appLabel = auth.appLabel,
+                        signingCertSha256 = auth.signingCertSha256,
+                        requestedActionLabel = describeAction(action),
                     )
                 }
             }
         }
     }
 
+    private fun describeAction(action: String?): String = when (action) {
+        BackupVaultContract.ACTION_CONNECT -> "Connexion et sauvegarde automatique"
+        BackupVaultContract.ACTION_DEPOSIT -> "Envoi d'une sauvegarde vers le coffre"
+        BackupVaultContract.ACTION_FETCH -> {
+            if (intent?.getBooleanExtra(BackupVaultContract.EXTRA_LIST_ONLY, false) == true) {
+                "Consultation de la liste de ses sauvegardes"
+            } else {
+                "Restauration d'une sauvegarde (démarrage / sync)"
+            }
+        }
+        else -> "Accès au coffre"
+    }
+
     private suspend fun dispatchAction(callerPackage: String) {
         when (intent?.action) {
-            BackupVaultContract.ACTION_DEPOSIT_BACKUP -> handleDeposit(callerPackage)
-            BackupVaultContract.ACTION_FETCH_BACKUP -> handleFetch(callerPackage)
-            else -> finishWithError("Action inconnue.")
+            BackupVaultContract.ACTION_CONNECT -> handleConnect(callerPackage)
+            BackupVaultContract.ACTION_DEPOSIT -> handleDeposit(callerPackage)
+            BackupVaultContract.ACTION_FETCH -> handleFetch(callerPackage)
+            else -> finishWithError(
+                code = BackupVaultContract.ERROR_UNSUPPORTED_ACTION,
+                message = "Action inconnue.",
+            )
         }
+    }
+
+    private suspend fun handleConnect(callerPackage: String) {
+        val repo = (application as CloudedApplication).container.backupRepository
+        val extraSystem = intent.getStringExtra(BackupVaultContract.EXTRA_SYSTEM)
+        val backups = repo.listRemoteFilesForPackage(callerPackage, extraSystem).getOrDefault(emptyList())
+
+        val resultIntent = Intent().apply {
+            putCommonSuccessExtras()
+            putExtra(BackupVaultContract.EXTRA_CONNECTED, true)
+            putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, backups.isNotEmpty())
+            putExtra(BackupVaultContract.EXTRA_BACKUP_COUNT, backups.size)
+        }
+        setResult(Activity.RESULT_OK, resultIntent)
+        finish()
     }
 
     private suspend fun handleDeposit(callerPackage: String) {
         val sourceUri = extractSourceUri(intent)
         if (sourceUri == null) {
-            finishWithError("Aucun fichier (Uri / EXTRA_STREAM) fourni pour le dépôt.")
+            finishWithError(
+                code = BackupVaultContract.ERROR_INVALID_URI,
+                message = "Aucun flux content:// fourni pour le dépôt.",
+            )
             return
         }
 
@@ -182,6 +263,7 @@ class BackupBridgeActivity : ComponentActivity() {
         val extraAppName = intent.getStringExtra(BackupVaultContract.EXTRA_APP_NAME)
         val extraExtension = intent.getStringExtra(BackupVaultContract.EXTRA_EXTENSION)
         val extraSystem = intent.getStringExtra(BackupVaultContract.EXTRA_SYSTEM)
+        val extraSha256 = intent.getStringExtra(BackupVaultContract.EXTRA_SHA256)
 
         val result = repo.stageAndEnqueueDeposit(
             sourceUri = sourceUri,
@@ -189,17 +271,33 @@ class BackupBridgeActivity : ComponentActivity() {
             extraAppName = extraAppName,
             extraExtension = extraExtension,
             extraSystem = extraSystem,
+            expectedSha256 = extraSha256,
+            verifyCallerOwnership = true,
         )
 
         if (result.isSuccess) {
             val record = result.getOrThrow()
             val resultIntent = Intent().apply {
+                putCommonSuccessExtras()
                 putExtra(BackupVaultContract.EXTRA_FILENAME, record.fileName)
+                putExtra(BackupVaultContract.EXTRA_SHA256, record.sha256)
+                putExtra(BackupVaultContract.EXTRA_SIZE_BYTES, record.fileSizeBytes)
+                putExtra(BackupVaultContract.EXTRA_TIMESTAMP_SECONDS, record.timestampSeconds)
             }
             setResult(Activity.RESULT_OK, resultIntent)
             finish()
         } else {
-            finishWithError(result.exceptionOrNull()?.message ?: "Échec lors de la mise en file du dépôt.")
+            val err = result.exceptionOrNull()
+            val code = when (err) {
+                is SecurityException -> BackupVaultContract.ERROR_INVALID_URI
+                is BackupIntegrityException -> BackupVaultContract.ERROR_INTEGRITY_FAILED
+                is BackupSizeLimitException -> BackupVaultContract.ERROR_SIZE_LIMIT_EXCEEDED
+                else -> BackupVaultContract.ERROR_INTERNAL
+            }
+            finishWithError(
+                code = code,
+                message = err?.message ?: "Échec lors de la mise en file du dépôt.",
+            )
         }
     }
 
@@ -207,18 +305,25 @@ class BackupBridgeActivity : ComponentActivity() {
         val repo = (application as CloudedApplication).container.backupRepository
         val extraSystem = intent.getStringExtra(BackupVaultContract.EXTRA_SYSTEM)
         val listOnly = intent.getBooleanExtra(BackupVaultContract.EXTRA_LIST_ONLY, false)
+        val includeList = intent.getBooleanExtra(BackupVaultContract.EXTRA_INCLUDE_BACKUP_LIST, false)
 
         if (listOnly) {
             val listResult = repo.listRemoteFilesForPackage(callerPackage, extraSystem)
             if (listResult.isSuccess) {
                 val names = ArrayList(listResult.getOrThrow().map { it.name })
                 val resultIntent = Intent().apply {
+                    putCommonSuccessExtras()
+                    putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, names.isNotEmpty())
+                    putExtra(BackupVaultContract.EXTRA_BACKUP_COUNT, names.size)
                     putStringArrayListExtra(BackupVaultContract.EXTRA_BACKUP_LIST, names)
                 }
                 setResult(Activity.RESULT_OK, resultIntent)
                 finish()
             } else {
-                finishWithError(listResult.exceptionOrNull()?.message ?: "Impossible de lister les sauvegardes.")
+                finishWithError(
+                    code = BackupVaultContract.ERROR_STORAGE_UNAVAILABLE,
+                    message = listResult.exceptionOrNull()?.message ?: "Impossible de lister les sauvegardes.",
+                )
             }
             return
         }
@@ -231,7 +336,8 @@ class BackupBridgeActivity : ComponentActivity() {
         )
 
         if (fetchResult.isSuccess) {
-            val downloadedFile = fetchResult.getOrThrow()
+            val fetched = fetchResult.getOrThrow()
+            val downloadedFile = fetched.file
             val authority = "${BuildConfig.APPLICATION_ID}.fileprovider"
             val contentUri = FileProvider.getUriForFile(this, authority, downloadedFile)
             val mimeType = resolveMimeType(downloadedFile)
@@ -242,15 +348,67 @@ class BackupBridgeActivity : ComponentActivity() {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
 
+            val optionalList = if (includeList) {
+                ArrayList(
+                    repo.listRemoteFilesForPackage(callerPackage, extraSystem)
+                        .getOrDefault(emptyList())
+                        .map { it.name },
+                )
+            } else {
+                null
+            }
+
             val resultIntent = Intent().apply {
+                putCommonSuccessExtras()
                 setDataAndType(contentUri, mimeType)
+                clipData = ClipData.newRawUri("clouded_backup", contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, true)
                 putExtra(BackupVaultContract.EXTRA_FILENAME, downloadedFile.name)
+                putExtra(BackupVaultContract.EXTRA_SHA256, fetched.sha256)
+                putExtra(BackupVaultContract.EXTRA_SIZE_BYTES, fetched.sizeBytes)
+                putExtra(BackupVaultContract.EXTRA_TIMESTAMP_SECONDS, fetched.timestampSeconds)
+                if (optionalList != null) {
+                    putExtra(BackupVaultContract.EXTRA_BACKUP_COUNT, optionalList.size)
+                    putStringArrayListExtra(BackupVaultContract.EXTRA_BACKUP_LIST, optionalList)
+                }
             }
             setResult(Activity.RESULT_OK, resultIntent)
             finish()
         } else {
-            finishWithError(fetchResult.exceptionOrNull()?.message ?: "Impossible de récupérer la sauvegarde.")
+            val err = fetchResult.exceptionOrNull()
+            if (err is BackupNotFoundException && targetFilename.isNullOrBlank()) {
+                // Premier lancement sans sauvegarde existante : succès propre avec EXTRA_HAS_BACKUP = false
+                val resultIntent = Intent().apply {
+                    putCommonSuccessExtras()
+                    putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, false)
+                    putExtra(BackupVaultContract.EXTRA_BACKUP_COUNT, 0)
+                    if (includeList) {
+                        putStringArrayListExtra(BackupVaultContract.EXTRA_BACKUP_LIST, arrayListOf())
+                    }
+                }
+                setResult(Activity.RESULT_OK, resultIntent)
+                finish()
+                return
+            }
+
+            val code = when (err) {
+                is BackupNotFoundException -> BackupVaultContract.ERROR_BACKUP_NOT_FOUND
+                is IllegalStateException -> BackupVaultContract.ERROR_STORAGE_UNAVAILABLE
+                else -> BackupVaultContract.ERROR_INTERNAL
+            }
+            finishWithError(
+                code = code,
+                message = err?.message ?: "Impossible de récupérer la sauvegarde.",
+            )
+        }
+    }
+
+    private fun Intent.putCommonSuccessExtras() {
+        putExtra(BackupVaultContract.EXTRA_PROTOCOL_VERSION, BackupVaultContract.PROTOCOL_VERSION)
+        putExtra(BackupVaultContract.EXTRA_CLOUDED_PACKAGE, packageName)
+        IpcSecurity.ownSigningCertSha256(this@BackupBridgeActivity)?.let { cert ->
+            putExtra(BackupVaultContract.EXTRA_CLOUDED_CERT_SHA256, cert)
         }
     }
 
@@ -271,8 +429,10 @@ class BackupBridgeActivity : ComponentActivity() {
             ?: "application/octet-stream"
     }
 
-    private fun finishWithError(message: String) {
+    private fun finishWithError(code: String, message: String) {
         val errIntent = Intent().apply {
+            putExtra(BackupVaultContract.EXTRA_PROTOCOL_VERSION, BackupVaultContract.PROTOCOL_VERSION)
+            putExtra(BackupVaultContract.EXTRA_ERROR_CODE, code)
             putExtra(BackupVaultContract.EXTRA_ERROR, message)
         }
         setResult(Activity.RESULT_CANCELED, errIntent)
@@ -284,6 +444,8 @@ class BackupBridgeActivity : ComponentActivity() {
 private fun ApprovalPromptDialog(
     callerPackage: String,
     appLabel: String,
+    signingCertSha256: String,
+    requestedActionLabel: String,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
 ) {
@@ -305,23 +467,55 @@ private fun ApprovalPromptDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "$appLabel souhaite déposer ou restaurer des sauvegardes via Clouded.",
+                    text = "$appLabel demande l'autorisation suivante :",
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = requestedActionLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = callerPackage,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    Column(
                         modifier = Modifier.padding(10.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = callerPackage,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "SHA-256 : ${IpcSecurity.formatFingerprintShort(signingCertSha256)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "L'application aura uniquement accès à son propre répertoire isolé dans votre coffre Clouded.",
+                    text = "Mode strict actif : la signature cryptographique sera épinglée et l'application n'aura accès qu'à son propre dossier isolé.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

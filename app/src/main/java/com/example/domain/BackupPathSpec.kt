@@ -32,12 +32,22 @@ object BackupPathSpec {
         return cleaned.ifBlank { DEFAULT_SYSTEM }
     }
 
+    private val STRICT_PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+
+    fun isValidPackageId(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\')) {
+            return false
+        }
+        return STRICT_PACKAGE_REGEX.matches(trimmed)
+    }
+
     fun sanitizePackageId(raw: String?): String {
-        val cleaned = raw.orEmpty()
-            .trim()
-            .replace("..", "")
-            .replace(PACKAGE_REGEX, "")
-        return cleaned
+        val trimmed = raw.orEmpty().trim()
+        if (trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\u0000')) {
+            return ""
+        }
+        return trimmed.replace(PACKAGE_REGEX, "")
     }
 
     fun sanitizeAppName(raw: String?, fallbackPackage: String): String {

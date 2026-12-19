@@ -97,6 +97,7 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
                 extraAppName = "clouded_manual",
                 extraExtension = null,
                 extraSystem = "android",
+                verifyCallerOwnership = false,
             )
             feedbackMessage.value = if (result.isSuccess) {
                 "Fichier mis en file : ${result.getOrThrow().fileName}"

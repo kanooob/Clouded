@@ -30,6 +30,7 @@ data class BackupRecord(
     val localPath: String?,
     val fileSizeBytes: Long,
     val timestampSeconds: Long,
+    val sha256: String? = null,
     val errorMessage: String? = null,
     val updatedAtMillis: Long = System.currentTimeMillis(),
 )
