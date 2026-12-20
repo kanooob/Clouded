@@ -127,4 +127,31 @@ class ExampleRobolectricTest {
     org.junit.Assert.assertFalse(json.contains("ULTRA_SECRET_S3_KEY"))
     org.junit.Assert.assertFalse(json.contains("SECRET_TOKEN_HASH"))
   }
+
+  @Test
+  fun `json export round trip preserves default frequency and retention`() {
+    val settings = com.example.data.prefs.VaultSettings(
+      vaultUser = "bob",
+      storageMode = com.example.data.prefs.StorageMode.LOCAL,
+      defaultScheduleFrequency = com.example.data.local.BackupScheduleFrequency.WEEKLY,
+      maxBackupsPerApp = 5,
+    )
+    val json = com.example.data.export.JsonExportManager.buildExportJson(
+      settings = settings,
+      transfers = emptyList(),
+      policies = emptyList(),
+    )
+    val parsed = com.example.data.export.JsonExportManager.parseExportJson(json).getOrThrow()
+    assertEquals("bob", parsed.vaultUser)
+    assertEquals("WEEKLY", parsed.storageSummary.defaultScheduleFrequency)
+    assertEquals(5, parsed.storageSummary.maxBackupsPerApp)
+  }
+
+  @Test
+  fun `integration prompt includes github releases download link`() {
+    val prompt = com.example.ui.screens.CloudedIntegrationPrompt.build("fr.galaxie.clouded")
+    org.junit.Assert.assertTrue(
+      prompt.contains("https://github.com/kanooob/Clouded/releases"),
+    )
+  }
 }

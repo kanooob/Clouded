@@ -11,7 +11,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +19,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -31,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -47,8 +46,6 @@ import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -68,17 +66,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
+import com.example.data.local.AppApprovalStatus
 import com.example.data.local.BackupRecord
 import com.example.data.local.TransferDirection
 import com.example.data.local.TransferStatus
@@ -87,6 +82,7 @@ import com.example.data.prefs.VaultSettings
 import com.example.ui.theme.LocalVaultStatusColors
 import com.example.ui.theme.VaultStatusColors
 import com.example.ui.util.Formatters
+import com.example.ui.viewmodel.LinkedAppSummary
 
 fun storageModeIcon(mode: StorageMode): ImageVector = when (mode) {
     StorageMode.LOCAL -> Icons.Rounded.PhoneAndroid
@@ -96,160 +92,181 @@ fun storageModeIcon(mode: StorageMode): ImageVector = when (mode) {
 }
 
 @Composable
-fun VaultOverviewBanner(
+fun VaultSummaryCard(
     vaultUser: String,
     storageMode: StorageMode,
     isConfigured: Boolean,
-    syncedCount: Int,
-    pendingCount: Int,
+    syncedAppsCount: Int,
+    backupCount: Int,
     errorCount: Int,
+    syncHealthRatio: Float,
     totalBytes: Long,
-    onStoragePillClick: () -> Unit,
+    onStorageClick: () -> Unit,
+    onRetryErrors: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val total = (syncedCount + pendingCount + errorCount).coerceAtLeast(0)
-    val syncRatio = if (total > 0) syncedCount.toFloat() / total.toFloat() else 0f
+    val statusColors = LocalVaultStatusColors.current
+    val healthPercent = (syncHealthRatio.coerceIn(0f, 1f) * 100).toInt()
+    val healthColor = when {
+        backupCount == 0 -> MaterialTheme.colorScheme.onSurfaceVariant
+        errorCount > 0 -> MaterialTheme.colorScheme.error
+        syncHealthRatio < 1f -> statusColors.pending
+        else -> statusColors.synced
+    }
 
-    Card(
-        shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth(),
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = modifier.fillMaxWidth(),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(198.dp),
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_vault_hero_1797169826654),
-                contentDescription = "Coffre Clouded",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xCC0A1929),
-                                Color(0xEB0E263D),
-                            ),
-                        ),
-                    ),
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                Text(
+                    text = "@$vaultUser · ${Formatters.formatBytes(totalBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+
+                Surface(
+                    onClick = onStorageClick,
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isConfigured) {
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                        } else {
+                            statusColors.pending.copy(alpha = 0.7f)
+                        },
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("banner_server_status"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (isConfigured) statusColors.synced else statusColors.pending),
+                        )
+                        Text(
+                            text = if (isConfigured) storageMode.shortLabel else "À configurer",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatColumn(
+                    value = syncedAppsCount.toString(),
+                    label = "Apps sync.",
+                    valueColor = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                StatDivider()
+                StatColumn(
+                    value = backupCount.toString(),
+                    label = "Sauvegardes",
+                    valueColor = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                StatDivider()
+                StatColumn(
+                    value = errorCount.toString(),
+                    label = "Erreurs",
+                    valueColor = if (errorCount > 0) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = "Profil @$vaultUser",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "backup/$vaultUser/android/ · ${Formatters.formatBytes(totalBytes)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFBAE6FD),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-
-                    Surface(
-                        onClick = onStoragePillClick,
-                        shape = RoundedCornerShape(50),
-                        color = if (isConfigured) Color(0x3310B981) else Color(0x33F59E0B),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isConfigured) Color(0xFF34D399) else Color(0xFFFBBF24),
-                        ),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("banner_server_status"),
+                    Text(
+                        text = "Santé de synchronisation",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(
-                                imageVector = storageModeIcon(storageMode),
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = if (isConfigured) storageMode.shortLabel else "À configurer",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = Color.White,
-                            )
-                        }
+                        Text(
+                            text = if (backupCount == 0) "—" else "$healthPercent %",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = healthColor,
+                        )
                     }
                 }
+                LinearProgressIndicator(
+                    progress = { if (backupCount == 0) 0f else syncHealthRatio.coerceIn(0f, 1f) },
+                    color = healthColor,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(50)),
+                )
+            }
 
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            if (errorCount > 0) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "$errorCount transfert(s) en erreur",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(
+                        onClick = onRetryErrors,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("summary_retry_errors_button"),
                     ) {
-                        MetricPill(
-                            label = "Synchronisés",
-                            value = syncedCount.toString(),
-                            accent = Color(0xFF34D399),
-                            modifier = Modifier.weight(1f),
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp),
                         )
-                        MetricPill(
-                            label = "En file",
-                            value = pendingCount.toString(),
-                            accent = Color(0xFFFBBF24),
-                            modifier = Modifier.weight(1f),
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Relancer",
+                            color = MaterialTheme.colorScheme.error,
                         )
-                        MetricPill(
-                            label = "Erreurs",
-                            value = errorCount.toString(),
-                            accent = Color(0xFFF87171),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-
-                    if (total > 0) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = "Santé de synchronisation",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFCBD5E1),
-                                )
-                                Text(
-                                    text = "${(syncRatio * 100).toInt()} %",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Color.White,
-                                )
-                            }
-                            LinearProgressIndicator(
-                                progress = { syncRatio },
-                                color = if (errorCount == 0) Color(0xFF34D399) else Color(0xFF38BDF8),
-                                trackColor = Color(0x33FFFFFF),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(50)),
-                            )
-                        }
                     }
                 }
             }
@@ -258,44 +275,213 @@ fun VaultOverviewBanner(
 }
 
 @Composable
-private fun MetricPill(
-    label: String,
+private fun StatColumn(
     value: String,
-    accent: Color,
+    label: String,
+    valueColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
+    Column(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0x2EFFFFFF),
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-        ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.headlineSmall,
+            color = valueColor,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun StatDivider() {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 12.dp)
+            .width(1.dp)
+            .height(34.dp)
+            .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+    )
+}
+
+@Composable
+fun RecentActionRow(
+    record: BackupRecord,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val statusColors = LocalVaultStatusColors.current
+    val isUpload = record.direction == TransferDirection.UPLOAD
+    val statusDotColor = when (record.status) {
+        TransferStatus.SYNCED -> statusColors.synced
+        TransferStatus.PENDING -> statusColors.pending
+        TransferStatus.IN_PROGRESS -> MaterialTheme.colorScheme.secondary
+        TransferStatus.ERROR -> MaterialTheme.colorScheme.error
+    }
+    val actionLabel = when {
+        record.status == TransferStatus.ERROR -> "Échec"
+        record.status == TransferStatus.IN_PROGRESS -> "En cours"
+        record.status == TransferStatus.PENDING -> "En attente"
+        isUpload -> "Sauvegarde"
+        else -> "Restauration"
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        AppIconBadge(
+            packageName = record.callingPackage,
+            appName = record.appName,
+            size = 34.dp,
+            cornerRadius = 9.dp,
+        )
+        Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Text(
+                    text = record.appName,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
-                        .background(accent),
+                        .background(statusDotColor),
                 )
                 Text(
-                    text = value,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = Color.White,
+                    text = actionLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (record.status == TransferStatus.ERROR) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
                 )
             }
             Text(
-                text = label,
+                text = "${Formatters.formatBytes(record.fileSizeBytes)} · ${Formatters.formatUnixTimestamp(record.timestampSeconds)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFFE2E8F0),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        Icon(
+            imageVector = if (isUpload) Icons.Rounded.CloudUpload else Icons.Rounded.CloudDownload,
+            contentDescription = if (isUpload) "Dépôt" else "Restauration",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+fun LinkedAppRow(
+    app: LinkedAppSummary,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val statusColors = LocalVaultStatusColors.current
+    val subtitle = buildString {
+        val countLabel = if (app.backupCount <= 1) {
+            "${app.backupCount} sauvegarde"
+        } else {
+            "${app.backupCount} sauvegardes"
+        }
+        append(countLabel)
+        if (app.totalBytes > 0) {
+            append(" · ${Formatters.formatBytes(app.totalBytes)}")
+        }
+    }
+
+    val badgeLabel = when {
+        app.hasError -> "${app.errorCount.coerceAtLeast(1)} err."
+        app.policy?.status == AppApprovalStatus.PENDING_APPROVAL -> "À valider"
+        app.policy?.status == AppApprovalStatus.DENIED -> "Bloquée"
+        app.policy?.scheduleFrequency?.intervalHours?.let { it > 0L } == true -> app.policy.scheduleFrequency.label
+        else -> null
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("linked_app_${app.packageName}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        AppIconBadge(
+            packageName = app.packageName,
+            appName = app.appName,
+            size = 44.dp,
+            cornerRadius = 12.dp,
+        )
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = app.appName,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (badgeLabel != null) {
+            val isAlert = app.hasError || app.policy?.status == AppApprovalStatus.DENIED
+            val isPending = app.policy?.status == AppApprovalStatus.PENDING_APPROVAL
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = when {
+                    isAlert -> MaterialTheme.colorScheme.errorContainer
+                    isPending -> statusColors.pendingContainer
+                    else -> MaterialTheme.colorScheme.surfaceVariant
+                },
+            ) {
+                Text(
+                    text = badgeLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = when {
+                        isAlert -> MaterialTheme.colorScheme.error
+                        isPending -> statusColors.pending
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = "Voir les sauvegardes de ${app.appName}",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 
@@ -311,53 +497,36 @@ fun TransferRecordCard(
     val isUpload = record.direction == TransferDirection.UPLOAD
     var expanded by remember(record.id) { mutableStateOf(false) }
 
-    Card(
-        shape = RoundedCornerShape(18.dp),
+    Surface(
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
             width = 1.dp,
             color = if (record.status == TransferStatus.ERROR) {
                 MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
             } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
             },
         ),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier
             .fillMaxWidth()
             .clickable { expanded = !expanded }
             .testTag("transfer_card_${record.id}"),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            if (isUpload) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isUpload) Icons.Rounded.CloudUpload else Icons.Rounded.CloudDownload,
-                        contentDescription = if (isUpload) "Dépôt" else "Récupération",
-                        tint = if (isUpload) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        },
-                    )
-                }
+                AppIconBadge(
+                    packageName = record.callingPackage,
+                    appName = record.appName,
+                    size = 38.dp,
+                    cornerRadius = 10.dp,
+                )
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -367,11 +536,9 @@ fun TransferRecordCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = record.callingPackage,
+                        text = if (isUpload) "Sauvegarde" else "Restauration",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -379,35 +546,18 @@ fun TransferRecordCard(
             }
 
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = record.fileName,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = if (expanded) 4 else 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                    ) {
-                        Text(
-                            text = if (isUpload) "Dépôt" else "Restau.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
+                Text(
+                    text = record.fileName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = if (expanded) 4 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                )
             }
 
             AnimatedVisibility(visible = record.status == TransferStatus.IN_PROGRESS) {
@@ -424,17 +574,17 @@ fun TransferRecordCard(
                 exit = fadeOut() + shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        DetailLine(label = "Package", value = record.callingPackage)
                         DetailLine(label = "Chemin", value = record.remotePath)
-                        DetailLine(label = "Profil", value = "@${record.vaultUser} · ${record.systemName}")
                         if (!record.sha256.isNullOrBlank()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -443,12 +593,12 @@ fun TransferRecordCard(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Intégrité SHA-256",
+                                        text = "SHA-256",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = "${record.sha256.take(20)}…${record.sha256.takeLast(8)}",
+                                        text = "${record.sha256.take(18)}…${record.sha256.takeLast(8)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
@@ -503,6 +653,7 @@ fun TransferRecordCard(
                             imageVector = Icons.Outlined.DeleteOutline,
                             contentDescription = "Retirer de l'historique",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
@@ -510,14 +661,14 @@ fun TransferRecordCard(
 
             if (record.status == TransferStatus.ERROR) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = record.errorMessage ?: "Erreur lors du transfert.",
@@ -604,7 +755,7 @@ fun StatusBadge(
         color = bg,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -612,11 +763,11 @@ fun StatusBadge(
                 imageVector = icon,
                 contentDescription = null,
                 tint = fg,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(13.dp),
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = fg,
             )
         }
@@ -656,7 +807,7 @@ fun StorageSwitcherSheet(
                 )
                 Column {
                     Text(
-                        text = "Moyen de stockage actif",
+                        text = "Stockage actif",
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
@@ -672,16 +823,13 @@ fun StorageSwitcherSheet(
                 val isReady = settings.isModeConfigured(mode)
                 Surface(
                     onClick = {
-                        if (isReady) {
-                            onSelectMode(mode)
-                            onDismiss()
-                        } else {
-                            onSelectMode(mode)
-                            onDismiss()
+                        onSelectMode(mode)
+                        onDismiss()
+                        if (!isReady) {
                             onOpenSettings()
                         }
                     },
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(
                         width = if (isActive) 1.5.dp else 1.dp,
                         color = if (isActive) {
@@ -707,8 +855,8 @@ fun StorageSwitcherSheet(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(
                                     if (isActive) {
                                         MaterialTheme.colorScheme.primary
@@ -742,29 +890,19 @@ fun StorageSwitcherSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = when {
-                                isActive -> MaterialTheme.colorScheme.primary
-                                isReady -> MaterialTheme.colorScheme.secondaryContainer
-                                else -> MaterialTheme.colorScheme.surfaceVariant
+                        Text(
+                            text = when {
+                                isActive -> "Actif"
+                                isReady -> "Prêt"
+                                else -> "Config."
                             },
-                        ) {
-                            Text(
-                                text = when {
-                                    isActive -> "Actif"
-                                    isReady -> "Prêt"
-                                    else -> "Configurer"
-                                },
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = when {
-                                    isActive -> MaterialTheme.colorScheme.onPrimary
-                                    isReady -> MaterialTheme.colorScheme.onSecondaryContainer
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
-                        }
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isActive) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
                     }
                 }
             }

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.data.prefs.VaultSettingsRepository
 import com.example.ipc.BackupVaultContract
 
 /**
@@ -10,6 +11,10 @@ object CloudedIntegrationPrompt {
 
     fun build(cloudedPackage: String): String = """
         Tu dois intégrer la sauvegarde et la restauration sécurisées avec l'application Android **Clouded** (`$cloudedPackage`) en utilisant EXCLUSIVEMENT le **protocole définitif Clouded IPC v${BackupVaultContract.PROTOCOL_VERSION}** (aucune rétro-compatibilité).
+
+        ### Téléchargement de Clouded (si non installé)
+        - Si Clouded (`$cloudedPackage`) n'est pas installé sur l'appareil (résolution d'Intent impossible), proposer à l'utilisateur de télécharger la dernière version depuis GitHub Releases :
+          `${VaultSettingsRepository.GITHUB_RELEASES_URL}`
 
         ### Objectifs à implémenter dans mon application
         1. **Restauration dès le premier lancement** (compatible avec le **mode strict** de Clouded) :
@@ -46,6 +51,7 @@ object CloudedIntegrationPrompt {
 
         ### Référence exacte du contrat Clouded IPC v${BackupVaultContract.PROTOCOL_VERSION}
         - Package Clouded : `$cloudedPackage`
+        - Lien de téléchargement officiel (GitHub Releases) : `${VaultSettingsRepository.GITHUB_RELEASES_URL}`
         - Actions (ActivityResult) :
           - `${BackupVaultContract.ACTION_CONNECT}`
           - `${BackupVaultContract.ACTION_DEPOSIT}`

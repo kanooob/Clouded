@@ -73,6 +73,7 @@ import com.example.data.RemoteAppGroup
 import com.example.data.prefs.StorageMode
 import com.example.data.remote.WebDavResource
 import com.example.domain.BackupPathSpec
+import com.example.ui.components.AppIconBadge
 import com.example.ui.util.Formatters
 import com.example.ui.viewmodel.ExplorerUiState
 import com.example.ui.viewmodel.VaultExplorerViewModel
@@ -358,19 +359,12 @@ private fun RemoteAppGroupCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Apps,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                }
+                AppIconBadge(
+                    packageName = group.packageId,
+                    appName = group.displayName,
+                    size = 42.dp,
+                    cornerRadius = 12.dp,
+                )
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

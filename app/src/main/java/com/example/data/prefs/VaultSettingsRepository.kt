@@ -2,6 +2,7 @@ package com.example.data.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.data.local.BackupScheduleFrequency
 import com.example.domain.BackupPathSpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,6 +56,9 @@ data class VaultSettings(
     val s3ForcePathStyle: Boolean = true,
     val autoApproveNewApps: Boolean = false,
     val wifiOnly: Boolean = true,
+    val onboardingCompleted: Boolean = false,
+    val defaultScheduleFrequency: BackupScheduleFrequency = BackupScheduleFrequency.DAILY,
+    val maxBackupsPerApp: Int = 10,
 ) {
     val isServerConfigured: Boolean
         get() = webDavUrl.isNotBlank() &&
@@ -102,6 +106,7 @@ class VaultSettingsRepository(context: Context) {
         val normalizedS3Bucket = newSettings.s3Bucket.trim().trim('/')
         val normalizedS3Region = newSettings.s3Region.trim().ifBlank { "us-east-1" }
         val normalizedS3Prefix = newSettings.s3Prefix.trim().trim('/')
+        val clampedRetention = newSettings.maxBackupsPerApp.coerceIn(0, 1000)
 
         val encryptedUser = KeystoreCrypto.encrypt(newSettings.username.trim())
         val encryptedPass = KeystoreCrypto.encrypt(newSettings.password)
@@ -124,6 +129,9 @@ class VaultSettingsRepository(context: Context) {
             .putBoolean(KEY_S3_FORCE_PATH_STYLE, newSettings.s3ForcePathStyle)
             .putBoolean(KEY_AUTO_APPROVE, newSettings.autoApproveNewApps)
             .putBoolean(KEY_WIFI_ONLY, newSettings.wifiOnly)
+            .putBoolean(KEY_ONBOARDING_COMPLETED, newSettings.onboardingCompleted)
+            .putString(KEY_DEFAULT_SCHEDULE_FREQUENCY, newSettings.defaultScheduleFrequency.name)
+            .putInt(KEY_MAX_BACKUPS_PER_APP, clampedRetention)
             .apply()
 
         _settings.value = newSettings.copy(
@@ -136,14 +144,23 @@ class VaultSettingsRepository(context: Context) {
             s3Region = normalizedS3Region,
             s3AccessKey = newSettings.s3AccessKey.trim(),
             s3Prefix = normalizedS3Prefix,
+            maxBackupsPerApp = clampedRetention,
         )
     }
 
     private fun readFromPrefs(): VaultSettings {
         val localTreeUri = prefs.getString(KEY_LOCAL_TREE_URI, "").orEmpty()
-        val modeName = prefs.getString(KEY_STORAGE_MODE, StorageMode.WEBDAV.name)
+        val webDavUrl = prefs.getString(KEY_WEBDAV_URL, "").orEmpty()
+        val s3Endpoint = prefs.getString(KEY_S3_ENDPOINT, "").orEmpty()
+        val hasExplicitOnboardingKey = prefs.contains(KEY_ONBOARDING_COMPLETED)
+        val hasExistingConfig = localTreeUri.isNotBlank() ||
+            webDavUrl.isNotBlank() ||
+            s3Endpoint.isNotBlank() ||
+            prefs.contains(KEY_VAULT_USER)
+
+        val modeName = prefs.getString(KEY_STORAGE_MODE, StorageMode.LOCAL.name)
         val rawMode = runCatching { StorageMode.valueOf(modeName.orEmpty()) }
-            .getOrDefault(StorageMode.WEBDAV)
+            .getOrDefault(StorageMode.LOCAL)
 
         // Seamless migration for legacy LOCAL configs that had a SAF tree URI selected
         val storageMode = if (rawMode == StorageMode.LOCAL && localTreeUri.isNotBlank()) {
@@ -152,14 +169,29 @@ class VaultSettingsRepository(context: Context) {
             rawMode
         }
 
+        val onboardingCompleted = if (hasExplicitOnboardingKey) {
+            prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+        } else {
+            hasExistingConfig
+        }
+
+        val freqName = prefs.getString(
+            KEY_DEFAULT_SCHEDULE_FREQUENCY,
+            BackupScheduleFrequency.DAILY.name,
+        )
+        val defaultFreq = runCatching { BackupScheduleFrequency.valueOf(freqName.orEmpty()) }
+            .getOrDefault(BackupScheduleFrequency.DAILY)
+
+        val maxBackupsPerApp = prefs.getInt(KEY_MAX_BACKUPS_PER_APP, 10).coerceIn(0, 1000)
+
         return VaultSettings(
             vaultUser = BackupPathSpec.sanitizeUser(prefs.getString(KEY_VAULT_USER, BackupPathSpec.DEFAULT_USER)),
             storageMode = storageMode,
             localTreeUri = localTreeUri,
-            webDavUrl = prefs.getString(KEY_WEBDAV_URL, "").orEmpty(),
+            webDavUrl = webDavUrl,
             username = KeystoreCrypto.decrypt(prefs.getString(KEY_WEBDAV_USERNAME, "").orEmpty()),
             password = KeystoreCrypto.decrypt(prefs.getString(KEY_WEBDAV_PASSWORD, "").orEmpty()),
-            s3Endpoint = prefs.getString(KEY_S3_ENDPOINT, "").orEmpty(),
+            s3Endpoint = s3Endpoint,
             s3Bucket = prefs.getString(KEY_S3_BUCKET, "").orEmpty(),
             s3Region = prefs.getString(KEY_S3_REGION, "us-east-1").orEmpty().ifBlank { "us-east-1" },
             s3AccessKey = KeystoreCrypto.decrypt(prefs.getString(KEY_S3_ACCESS_KEY, "").orEmpty()),
@@ -168,10 +200,15 @@ class VaultSettingsRepository(context: Context) {
             s3ForcePathStyle = prefs.getBoolean(KEY_S3_FORCE_PATH_STYLE, true),
             autoApproveNewApps = prefs.getBoolean(KEY_AUTO_APPROVE, false),
             wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true),
+            onboardingCompleted = onboardingCompleted,
+            defaultScheduleFrequency = defaultFreq,
+            maxBackupsPerApp = maxBackupsPerApp,
         )
     }
 
     companion object {
+        const val GITHUB_RELEASES_URL = "https://github.com/kanooob/Clouded/releases"
+
         private const val PREFS_NAME = "clouded_secure_prefs"
         private const val KEY_VAULT_USER = "vault_user"
         private const val KEY_STORAGE_MODE = "storage_mode"
@@ -188,5 +225,8 @@ class VaultSettingsRepository(context: Context) {
         private const val KEY_S3_FORCE_PATH_STYLE = "s3_force_path_style"
         private const val KEY_AUTO_APPROVE = "auto_approve_new_apps"
         private const val KEY_WIFI_ONLY = "wifi_only"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_DEFAULT_SCHEDULE_FREQUENCY = "default_schedule_frequency"
+        private const val KEY_MAX_BACKUPS_PER_APP = "max_backups_per_app"
     }
 }

@@ -28,9 +28,12 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -38,10 +41,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TransfersScreen
 import com.example.ui.screens.VaultExplorerScreen
 import com.example.ui.theme.CloudedTheme
+import com.example.ui.viewmodel.OnboardingViewModel
 import com.example.ui.viewmodel.SettingsViewModel
 import com.example.ui.viewmodel.TransfersViewModel
 import com.example.ui.viewmodel.VaultExplorerViewModel
@@ -67,7 +72,7 @@ private data class NavTab(
 private val navTabs = listOf(
     NavTab(
         route = TransfersRoute,
-        label = "Transferts",
+        label = "Accueil",
         selectedIcon = Icons.Rounded.SwapVert,
         unselectedIcon = Icons.Outlined.SwapVert,
         testTag = "nav_tab_transfers",
@@ -81,7 +86,7 @@ private val navTabs = listOf(
     ),
     NavTab(
         route = SettingsRoute,
-        label = "Configuration",
+        label = "Paramètres",
         selectedIcon = Icons.Rounded.Settings,
         unselectedIcon = Icons.Outlined.Settings,
         testTag = "nav_tab_settings",
@@ -96,8 +101,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
             val useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
+            val app = application as CloudedApplication
+            val settings by app.container.settingsRepository.settings.collectAsStateWithLifecycle()
+
             CloudedTheme {
-                CloudedAppShell(useNavRail = useNavRail)
+                if (!settings.onboardingCompleted) {
+                    val onboardingVm: OnboardingViewModel = viewModel()
+                    OnboardingScreen(
+                        viewModel = onboardingVm,
+                        onCompleted = {
+                            // settings.onboardingCompleted is now true, triggering direct transition to home
+                        },
+                    )
+                } else {
+                    CloudedAppShell(useNavRail = useNavRail)
+                }
             }
         }
     }
@@ -109,13 +127,15 @@ fun CloudedAppShell(useNavRail: Boolean) {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
 
-    val navigateToTab: (Any) -> Unit = { destination ->
-        navController.navigate(destination) {
-            popUpTo(navController.graph.findStartDestination().id) {
-                saveState = true
+    val navigateToTab: (Any) -> Unit = remember(navController) {
+        { destination ->
+            navController.navigate(destination) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
             }
-            launchSingleTop = true
-            restoreState = true
         }
     }
 

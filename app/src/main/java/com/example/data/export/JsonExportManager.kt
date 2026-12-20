@@ -52,6 +52,8 @@ data class StorageExportSummary(
     val s3ForcePathStyle: Boolean? = null,
     val hasS3Credentials: Boolean = false,
     val hasSafFolderConfigured: Boolean = false,
+    val defaultScheduleFrequency: String? = null,
+    val maxBackupsPerApp: Int? = null,
 )
 
 @Serializable
@@ -107,9 +109,35 @@ object JsonExportManager {
         explicitNulls = false
     }
 
+    private val parseJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
     fun suggestedFileName(prefix: String = "clouded-export"): String {
         val formatter = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
         return "$prefix-${formatter.format(Date())}.json"
+    }
+
+    fun parseExportJson(jsonContent: String): Result<CloudedJsonExport> = runCatching {
+        val parsed = parseJson.decodeFromString<CloudedJsonExport>(jsonContent.trim())
+        require(parsed.format == "clouded_export") {
+            "Ce fichier n'est pas une sauvegarde JSON Clouded valide."
+        }
+        parsed
+    }
+
+    suspend fun readJsonFromUri(
+        context: Context,
+        sourceUri: Uri,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val stream = context.contentResolver.openInputStream(sourceUri)
+                ?: throw IllegalStateException("Impossible d'ouvrir le fichier sélectionné.")
+            stream.use { input ->
+                input.bufferedReader(Charsets.UTF_8).readText()
+            }
+        }
     }
 
     /**
@@ -180,6 +208,8 @@ object JsonExportManager {
             s3ForcePathStyle = if (settings.s3Endpoint.isNotBlank()) settings.s3ForcePathStyle else null,
             hasS3Credentials = settings.s3AccessKey.isNotBlank() && settings.s3SecretKey.isNotBlank(),
             hasSafFolderConfigured = settings.isSafConfigured,
+            defaultScheduleFrequency = settings.defaultScheduleFrequency.name,
+            maxBackupsPerApp = settings.maxBackupsPerApp,
         )
 
         val summary = ExportMetricsSummary(

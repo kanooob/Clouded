@@ -64,6 +64,11 @@ class UploadWorker(
                         errorMessage = null,
                         localPath = null,
                     )
+                    app.container.backupRepository.enforceRetentionPolicy(
+                        packageId = record.callingPackage,
+                        systemName = record.systemName,
+                        vaultUser = record.vaultUser,
+                    )
                     Result.success()
                 } else {
                     val msg = localSave.exceptionOrNull()?.message ?: "Erreur d'écriture locale"
@@ -101,6 +106,11 @@ class UploadWorker(
                         status = TransferStatus.SYNCED,
                         errorMessage = null,
                         localPath = null,
+                    )
+                    app.container.backupRepository.enforceRetentionPolicy(
+                        packageId = record.callingPackage,
+                        systemName = record.systemName,
+                        vaultUser = record.vaultUser,
                     )
                     Result.success()
                 } else {
@@ -151,6 +161,11 @@ class UploadWorker(
                         status = TransferStatus.SYNCED,
                         errorMessage = null,
                         localPath = null,
+                    )
+                    app.container.backupRepository.enforceRetentionPolicy(
+                        packageId = record.callingPackage,
+                        systemName = record.systemName,
+                        vaultUser = record.vaultUser,
                     )
                     Result.success()
                 } else {

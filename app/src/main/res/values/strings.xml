@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Clouded</string>
-    <string name="nav_transfers">Transferts</string>
+    <string name="nav_transfers">Accueil</string>
     <string name="nav_explorer">Coffre</string>
-    <string name="nav_settings">Configuration</string>
+    <string name="nav_settings">Paramètres</string>
     <string name="bridge_activity_label">Pont Clouded</string>
     <string name="transfers_title">Activité du coffre</string>
     <string name="explorer_title">Coffre distant</string>

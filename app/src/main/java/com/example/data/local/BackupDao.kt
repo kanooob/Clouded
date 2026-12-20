@@ -39,6 +39,12 @@ interface BackupDao {
     @Query("DELETE FROM backup_records WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("SELECT * FROM backup_records WHERE callingPackage = :packageName ORDER BY timestampSeconds DESC, id DESC")
+    suspend fun getRecordsForPackage(packageName: String): List<BackupRecord>
+
+    @Query("DELETE FROM backup_records WHERE callingPackage = :packageName AND fileName = :fileName")
+    suspend fun deleteByPackageAndFileName(packageName: String, fileName: String)
+
     @Query("DELETE FROM backup_records WHERE status = :status")
     suspend fun deleteByStatus(status: TransferStatus)
 }

@@ -148,6 +148,31 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         settingsRepo.updateSettings(updated)
     }
 
+    fun updateDefaultScheduleFrequency(frequency: com.example.data.local.BackupScheduleFrequency) {
+        val updated = _draftSettings.value.copy(defaultScheduleFrequency = frequency)
+        _draftSettings.value = updated
+        settingsRepo.updateSettings(updated)
+        _savedConfirmation.value = "Fréquence par défaut : ${frequency.label}."
+    }
+
+    fun updateMaxBackupsPerApp(count: Int) {
+        val clamped = count.coerceIn(0, 1000)
+        val updated = _draftSettings.value.copy(maxBackupsPerApp = clamped)
+        _draftSettings.value = updated
+        settingsRepo.updateSettings(updated)
+        _savedConfirmation.value = if (clamped == 0) {
+            "Conservation illimitée des sauvegardes."
+        } else {
+            "Conservation limitée à $clamped sauvegardes par application."
+        }
+    }
+
+    fun reopenOnboarding() {
+        val updated = _draftSettings.value.copy(onboardingCompleted = false)
+        _draftSettings.value = updated
+        settingsRepo.updateSettings(updated)
+    }
+
     fun saveSettings() {
         settingsRepo.updateSettings(_draftSettings.value)
         _draftSettings.value = settingsRepo.currentSettings()

@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.CloudedApplication
+import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupRecord
 import com.example.data.local.TransferDirection
@@ -20,27 +21,48 @@ import kotlinx.coroutines.launch
 
 enum class TransferFilter(val label: String) {
     ALL("Tous"),
-    UPLOADS("Dépôts"),
-    DOWNLOADS("Récupérations"),
-    PENDING("En file"),
     SYNCED("Synchronisés"),
     ERRORS("Erreurs"),
+    PENDING("En cours"),
+    UPLOADS("Dépôts"),
+    DOWNLOADS("Restau."),
 }
 
 enum class TransferSort(val label: String) {
-    RECENT("Plus récents"),
-    LARGEST("Plus volumineux"),
-    APP_NAME("Par app"),
+    RECENT("Récents"),
+    LARGEST("Taille"),
+    APP_NAME("App"),
+}
+
+data class LinkedAppSummary(
+    val packageName: String,
+    val appName: String,
+    val backupCount: Int,
+    val syncedCount: Int,
+    val errorCount: Int,
+    val totalBytes: Long,
+    val lastActivityMillis: Long,
+    val policy: AppPolicyEntity?,
+    val records: List<BackupRecord>,
+) {
+    val isAllowed: Boolean
+        get() = policy?.status == AppApprovalStatus.ALLOWED
+
+    val hasError: Boolean
+        get() = errorCount > 0 || !policy?.securityAlertMessage.isNullOrBlank()
 }
 
 data class TransfersUiState(
     val allRecords: List<BackupRecord> = emptyList(),
     val records: List<BackupRecord> = emptyList(),
+    val recentActions: List<BackupRecord> = emptyList(),
+    val linkedApps: List<LinkedAppSummary> = emptyList(),
     val policies: List<AppPolicyEntity> = emptyList(),
     val selectedFilter: TransferFilter = TransferFilter.ALL,
     val selectedSort: TransferSort = TransferSort.RECENT,
     val searchQuery: String = "",
     val settings: VaultSettings = VaultSettings(),
+    val syncedAppsCount: Int = 0,
     val syncedCount: Int = 0,
     val pendingOrActiveCount: Int = 0,
     val errorCount: Int = 0,
@@ -49,6 +71,12 @@ data class TransfersUiState(
     val totalBytesTransferred: Long = 0L,
     val feedbackMessage: String? = null,
 ) {
+    val totalBackupsCount: Int
+        get() = allRecords.size
+
+    val syncHealthRatio: Float
+        get() = if (allRecords.isNotEmpty()) syncedCount.toFloat() / allRecords.size.toFloat() else 1f
+
     val hasActiveFilterOrSearch: Boolean
         get() = selectedFilter != TransferFilter.ALL || searchQuery.isNotBlank()
 
@@ -123,14 +151,57 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        val recordsByRecent = allRecords.sortedWith(
+            compareByDescending<BackupRecord> { it.timestampSeconds }.thenByDescending { it.id },
+        )
+
+        val recordsByPackage = recordsByRecent.groupBy { it.callingPackage }
+        val policiesByPackage = policies.associateBy { it.packageName }
+        val allPackages = (policiesByPackage.keys + recordsByPackage.keys)
+            .filter { it.isNotBlank() }
+
+        val linkedApps = allPackages.map { pkg ->
+            val policy = policiesByPackage[pkg]
+            val appRecords = recordsByPackage[pkg].orEmpty()
+            val resolvedName = policy?.appLabel?.takeIf { it.isNotBlank() }
+                ?: appRecords.firstOrNull()?.appName?.takeIf { it.isNotBlank() }
+                ?: backupRepo.resolveInstalledAppLabel(pkg)
+            val latestRecordMillis = appRecords.maxOfOrNull {
+                maxOf(it.updatedAtMillis, it.timestampSeconds * 1000L)
+            } ?: 0L
+            val latestMillis = maxOf(policy?.lastInteractionMillis ?: 0L, latestRecordMillis)
+
+            LinkedAppSummary(
+                packageName = pkg,
+                appName = resolvedName,
+                backupCount = appRecords.size,
+                syncedCount = appRecords.count { it.status == TransferStatus.SYNCED },
+                errorCount = appRecords.count { it.status == TransferStatus.ERROR },
+                totalBytes = appRecords.sumOf { it.fileSizeBytes },
+                lastActivityMillis = latestMillis,
+                policy = policy,
+                records = appRecords,
+            )
+        }.sortedWith(
+            compareByDescending<LinkedAppSummary> { it.lastActivityMillis }
+                .thenBy { it.appName.lowercase() },
+        )
+
+        val syncedAppsCount = linkedApps.count {
+            it.syncedCount > 0 || it.policy?.status == AppApprovalStatus.ALLOWED
+        }
+
         TransfersUiState(
-            allRecords = allRecords,
+            allRecords = recordsByRecent,
             records = sorted,
+            recentActions = recordsByRecent.take(3),
+            linkedApps = linkedApps,
             policies = policies,
             selectedFilter = params.filter,
             selectedSort = params.sort,
             searchQuery = params.query,
             settings = settings,
+            syncedAppsCount = syncedAppsCount,
             syncedCount = allRecords.count { it.status == TransferStatus.SYNCED },
             pendingOrActiveCount = allRecords.count {
                 it.status == TransferStatus.PENDING || it.status == TransferStatus.IN_PROGRESS
@@ -180,6 +251,15 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
                 "$count transfert(s) en erreur relancé(s)."
             } else {
                 "Aucun transfert à relancer."
+            }
+        }
+    }
+
+    fun requestBackupNow(packageName: String) {
+        viewModelScope.launch {
+            val result = backupRepo.requestBackupNow(packageName)
+            feedbackMessage.value = result.getOrElse {
+                it.message ?: "Impossible d'envoyer la demande."
             }
         }
     }

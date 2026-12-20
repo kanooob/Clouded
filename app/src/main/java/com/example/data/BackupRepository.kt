@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.data.export.CloudedJsonExport
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPolicyEntity
@@ -171,7 +172,8 @@ class BackupRepository(
             }
         }
 
-        val autoApprove = settingsRepository.currentSettings().autoApproveNewApps
+        val currentSettings = settingsRepository.currentSettings()
+        val autoApprove = currentSettings.autoApproveNewApps
         val initialStatus = if (autoApprove) {
             AppApprovalStatus.ALLOWED
         } else {
@@ -183,8 +185,12 @@ class BackupRepository(
             status = initialStatus,
             signingCertSha256 = if (autoApprove) liveCert else null,
             lastInteractionMillis = now,
+            scheduleFrequency = currentSettings.defaultScheduleFrequency,
         )
         policyDao.upsert(created)
+        if (autoApprove) {
+            BackupRequestWorker.schedule(context, callingPackage, created.scheduleFrequency)
+        }
 
         if (autoApprove) {
             CallerAuthResult.Allowed(created)
@@ -422,6 +428,11 @@ class BackupRepository(
                             status = TransferStatus.SYNCED,
                             errorMessage = null,
                             localPath = null,
+                        )
+                        enforceRetentionPolicy(
+                            packageId = safePackage,
+                            systemName = resolvedSystem,
+                            vaultUser = settings.vaultUser,
                         )
                         record.copy(id = insertedId, status = TransferStatus.SYNCED, localPath = null)
                     } else {
@@ -832,6 +843,141 @@ class BackupRepository(
             )
             StorageMode.S3_COMPATIBLE -> s3StorageClient.downloadToOutputStream(settings, remotePath, outputStream)
             StorageMode.WEBDAV -> webDavClient.downloadToOutputStream(settings, remotePath, outputStream)
+        }
+    }
+
+    suspend fun enforceRetentionPolicy(
+        packageId: String,
+        systemName: String = BackupPathSpec.DEFAULT_SYSTEM,
+        vaultUser: String = settingsRepository.currentSettings().vaultUser,
+    ): Int = withContext(Dispatchers.IO) {
+        val settings = settingsRepository.currentSettings()
+        val maxKeep = settings.maxBackupsPerApp
+        if (maxKeep <= 0) return@withContext 0
+
+        val safePackage = BackupPathSpec.sanitizePackageId(packageId)
+        val safeSystem = BackupPathSpec.sanitizeSystem(systemName)
+        if (safePackage.isBlank()) return@withContext 0
+
+        val filesResult = listRemoteFilesForPackage(safePackage, safeSystem)
+        val files = filesResult.getOrNull() ?: return@withContext 0
+        if (files.size <= maxKeep) return@withContext 0
+
+        val toDelete = files.drop(maxKeep)
+        var deletedCount = 0
+        for (file in toDelete) {
+            val remotePath = BackupPathSpec.buildRemoteFilePath(
+                vaultUser = vaultUser,
+                system = safeSystem,
+                packageId = safePackage,
+                fileName = file.name,
+            )
+            val result = when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.deleteBackup(
+                    settings = settings,
+                    vaultUser = vaultUser,
+                    systemName = safeSystem,
+                    packageId = safePackage,
+                    fileName = file.name,
+                )
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.deleteObject(settings, remotePath)
+                StorageMode.WEBDAV -> webDavClient.deleteResource(settings, remotePath)
+            }
+            if (result.isSuccess) {
+                deletedCount++
+                backupDao.deleteByPackageAndFileName(safePackage, file.name)
+            }
+        }
+        deletedCount
+    }
+
+    suspend fun restoreFromJsonExport(export: CloudedJsonExport): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val current = settingsRepository.currentSettings()
+            val summary = export.storageSummary
+            val restoredMode = runCatching { StorageMode.valueOf(summary.activeMode) }
+                .getOrDefault(StorageMode.LOCAL)
+            val restoredFreq = summary.defaultScheduleFrequency?.let {
+                runCatching { BackupScheduleFrequency.valueOf(it) }.getOrNull()
+            } ?: current.defaultScheduleFrequency
+
+            val updatedSettings = current.copy(
+                vaultUser = BackupPathSpec.sanitizeUser(export.vaultUser),
+                storageMode = restoredMode,
+                webDavUrl = summary.webDavUrl ?: current.webDavUrl,
+                s3Endpoint = summary.s3Endpoint ?: current.s3Endpoint,
+                s3Bucket = summary.s3Bucket ?: current.s3Bucket,
+                s3Region = summary.s3Region ?: current.s3Region,
+                s3Prefix = summary.s3Prefix ?: current.s3Prefix,
+                s3ForcePathStyle = summary.s3ForcePathStyle ?: current.s3ForcePathStyle,
+                autoApproveNewApps = summary.autoApproveNewApps,
+                wifiOnly = summary.wifiOnly,
+                defaultScheduleFrequency = restoredFreq,
+                maxBackupsPerApp = (summary.maxBackupsPerApp ?: current.maxBackupsPerApp).coerceIn(0, 1000),
+                onboardingCompleted = true,
+            )
+            settingsRepository.updateSettings(updatedSettings)
+
+            var restoredPolicies = 0
+            for (item in export.appPolicies) {
+                val safePkg = BackupPathSpec.sanitizePackageId(item.packageName)
+                if (safePkg.isBlank()) continue
+                val approval = runCatching { AppApprovalStatus.valueOf(item.status) }
+                    .getOrDefault(AppApprovalStatus.PENDING_APPROVAL)
+                val frequency = runCatching { BackupScheduleFrequency.valueOf(item.scheduleFrequency) }
+                    .getOrDefault(restoredFreq)
+                val entity = AppPolicyEntity(
+                    packageName = safePkg,
+                    appLabel = item.appLabel.ifBlank { resolveInstalledAppLabel(safePkg) },
+                    status = approval,
+                    signingCertSha256 = item.signingCertSha256,
+                    lastInteractionMillis = item.lastInteractionMillis,
+                    scheduleFrequency = frequency,
+                    lastAutoBackupAtMillis = item.lastAutoBackupAtMillis,
+                    lastRequestStatus = item.lastRequestStatus,
+                    securityAlertMessage = item.securityAlertMessage,
+                )
+                policyDao.upsert(entity)
+                if (approval == AppApprovalStatus.ALLOWED && !entity.signingCertSha256.isNullOrBlank()) {
+                    BackupRequestWorker.schedule(context, safePkg, frequency)
+                }
+                restoredPolicies++
+            }
+
+            val existingKeys = backupDao.getAllRecords()
+                .map { "${it.callingPackage}|${it.fileName}|${it.timestampSeconds}" }
+                .toMutableSet()
+            var restoredTransfers = 0
+            for (item in export.transfers) {
+                val key = "${item.callingPackage}|${item.fileName}|${item.timestampSeconds}"
+                if (key in existingKeys) continue
+                val direction = runCatching { TransferDirection.valueOf(item.direction) }
+                    .getOrDefault(TransferDirection.UPLOAD)
+                val status = runCatching { TransferStatus.valueOf(item.status) }
+                    .getOrDefault(TransferStatus.SYNCED)
+                backupDao.insert(
+                    BackupRecord(
+                        direction = direction,
+                        status = status,
+                        fileName = item.fileName,
+                        callingPackage = item.callingPackage,
+                        appName = item.appName,
+                        systemName = item.systemName,
+                        vaultUser = item.vaultUser,
+                        remotePath = item.remotePath,
+                        localPath = null,
+                        fileSizeBytes = item.fileSizeBytes,
+                        timestampSeconds = item.timestampSeconds,
+                        sha256 = item.sha256,
+                        errorMessage = item.errorMessage,
+                        updatedAtMillis = item.updatedAtMillis,
+                    ),
+                )
+                existingKeys.add(key)
+                restoredTransfers++
+            }
+
+            "Profil @${updatedSettings.vaultUser} rétabli ($restoredPolicies app(s), $restoredTransfers entrée(s))."
         }
     }
 

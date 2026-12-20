@@ -1,12 +1,18 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,16 +29,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoDelete
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
@@ -85,8 +95,10 @@ import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
+import com.example.data.prefs.VaultSettingsRepository
 import com.example.domain.BackupPathSpec
 import com.example.ipc.IpcSecurity
+import com.example.ui.components.AppIconBadge
 import com.example.ui.components.JsonExportSheet
 import com.example.ui.components.S3ConfigForm
 import com.example.ui.components.StorageModeOptionTile
@@ -95,7 +107,9 @@ import com.example.ui.util.Formatters
 import com.example.ui.viewmodel.ConnectionTestState
 import com.example.ui.viewmodel.SettingsViewModel
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val settingsRetentionChoices = listOf(3, 5, 10, 20, 50, 0)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
@@ -577,6 +591,64 @@ fun SettingsScreen(
                     }
                 }
 
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.AutoDelete,
+                        title = "Fréquence & conservation par défaut",
+                    ) {
+                        Text(
+                            text = "Fréquence de demande par défaut (nouvelles apps)",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            BackupScheduleFrequency.entries.forEach { option ->
+                                FilterChip(
+                                    selected = draft.defaultScheduleFrequency == option,
+                                    onClick = { viewModel.updateDefaultScheduleFrequency(option) },
+                                    label = { Text(option.label) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_default_freq_${option.name.lowercase()}"),
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                        Text(
+                            text = if (draft.maxBackupsPerApp <= 0) {
+                                "Conservation : illimitée par application"
+                            } else {
+                                "Conservation : ${draft.maxBackupsPerApp} sauvegardes max par application"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Text(
+                            text = "Au-delà de cette limite, les sauvegardes les plus anciennes sont supprimées automatiquement après un nouveau dépôt.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            settingsRetentionChoices.forEach { count ->
+                                FilterChip(
+                                    selected = draft.maxBackupsPerApp == count,
+                                    onClick = { viewModel.updateMaxBackupsPerApp(count) },
+                                    label = { Text(if (count == 0) "Illimité" else "$count max") },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_retention_$count"),
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (draft.storageMode.isRemote) {
                     item {
                         SectionCard(
@@ -665,6 +737,75 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Ouvrir le tutoriel d'intégration")
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                        Text(
+                            text = "Lien de téléchargement GitHub (pour les apps tierces)",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = VaultSettingsRepository.GITHUB_RELEASES_URL,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(
+                                        ClipData.newPlainText(
+                                            "Clouded GitHub",
+                                            VaultSettingsRepository.GITHUB_RELEASES_URL,
+                                        ),
+                                    )
+                                    viewModel.showFeedback("Lien GitHub copié.")
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_copy_github_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Copier")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(VaultSettingsRepository.GITHUB_RELEASES_URL),
+                                    )
+                                    runCatching { context.startActivity(intent) }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_open_github_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Ouvrir")
+                            }
+                        }
                     }
                 }
 
@@ -679,17 +820,32 @@ fun SettingsScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 text = "Clouded v${BuildConfig.VERSION_NAME} (SimVer)",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "Incrément majeur 3.0.0 : protocole de transfert IPC v3 définitif sans rétro-compatibilité (restauration dès le 1er lancement en mode strict, authentification mutuelle par empreinte SHA-256 et PendingIntent immuable, jetons hachés à usage unique, intégrité SHA-256 et prompt IA intégré).",
+                                text = "Incrément mineur 3.1.0 : accueil épuré avec stats essentielles, liste des apps liées (logos réels + détail des sauvegardes), historique dédié, assistant de bienvenue 3 étapes avec restauration JSON, rétention automatique et lien GitHub intégré.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            OutlinedButton(
+                                onClick = { viewModel.reopenOnboarding() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_reopen_onboarding_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Replay,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Revoir l'écran de bienvenue")
+                            }
                         }
                     }
                 }
@@ -837,7 +993,18 @@ private fun AppPolicyCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Row(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AppIconBadge(
+                        packageName = policy.packageName,
+                        appName = policy.appLabel,
+                        size = 36.dp,
+                        cornerRadius = 10.dp,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = policy.appLabel,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -868,6 +1035,7 @@ private fun AppPolicyCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
