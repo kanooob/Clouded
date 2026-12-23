@@ -325,6 +325,10 @@ fun LinkedAppRow(
     modifier: Modifier = Modifier,
 ) {
     val statusColors = LocalVaultStatusColors.current
+    val lastSyncDays = remember(app.lastSyncedAtMillis) { app.daysSinceLastSuccess() }
+    val lastSyncText = remember(app.lastSyncedAtMillis) { app.lastSyncedLabel() }
+    val isStale = lastSyncDays != null && lastSyncDays >= 7L
+
     val subtitle = buildString {
         val countLabel = if (app.backupCount <= 1) {
             "${app.backupCount} sauvegarde"
@@ -372,6 +376,18 @@ fun LinkedAppRow(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = lastSyncText,
+                style = MaterialTheme.typography.labelSmall,
+                color = when {
+                    app.hasError -> MaterialTheme.colorScheme.error
+                    isStale -> statusColors.pending
+                    app.lastSyncedAtMillis > 0L -> statusColors.synced
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

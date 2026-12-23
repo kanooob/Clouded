@@ -44,6 +44,7 @@ data class LinkedAppSummary(
     val errorCount: Int,
     val totalBytes: Long,
     val lastActivityMillis: Long,
+    val lastSyncedAtMillis: Long = 0L,
     val policy: AppPolicyEntity?,
     val records: List<BackupRecord>,
 ) {
@@ -52,6 +53,21 @@ data class LinkedAppSummary(
 
     val hasError: Boolean
         get() = errorCount > 0 || !policy?.securityAlertMessage.isNullOrBlank()
+
+    fun daysSinceLastSuccess(nowMillis: Long = System.currentTimeMillis()): Long? {
+        if (lastSyncedAtMillis <= 0L) return null
+        val diff = (nowMillis - lastSyncedAtMillis).coerceAtLeast(0L)
+        return diff / (24L * 60L * 60L * 1000L)
+    }
+
+    fun lastSyncedLabel(nowMillis: Long = System.currentTimeMillis()): String {
+        val days = daysSinceLastSuccess(nowMillis) ?: return "Jamais sauvegardée"
+        return when (days) {
+            0L -> "Réussie aujourd'hui"
+            1L -> "Réussie hier"
+            else -> "Réussie il y a ${days}j"
+        }
+    }
 }
 
 data class TransfersUiState(
@@ -172,6 +188,9 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
             val latestRecordMillis = appRecords.maxOfOrNull {
                 maxOf(it.updatedAtMillis, it.timestampSeconds * 1000L)
             } ?: 0L
+            val latestSyncedMillis = appRecords
+                .filter { it.status == TransferStatus.SYNCED && it.direction == TransferDirection.UPLOAD }
+                .maxOfOrNull { maxOf(it.updatedAtMillis, it.timestampSeconds * 1000L) } ?: 0L
             val latestMillis = maxOf(policy?.lastInteractionMillis ?: 0L, latestRecordMillis)
 
             LinkedAppSummary(
@@ -182,6 +201,7 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
                 errorCount = appRecords.count { it.status == TransferStatus.ERROR },
                 totalBytes = appRecords.sumOf { it.fileSizeBytes },
                 lastActivityMillis = latestMillis,
+                lastSyncedAtMillis = latestSyncedMillis,
                 policy = policy,
                 records = appRecords,
             )

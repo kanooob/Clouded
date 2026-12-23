@@ -37,7 +37,7 @@ class Converters {
 
 @Database(
     entities = [BackupRecord::class, AppPolicyEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 @TypeConverters(Converters::class)
@@ -52,7 +52,7 @@ abstract class AppDatabase : RoomDatabase() {
                 AppDatabase::class.java,
                 "clouded_vault.db",
             )
-                .fallbackToDestructiveMigration(dropAllTables = true)
+                .addMigrations(*DatabaseMigrations.ALL)
                 .build()
         }
     }

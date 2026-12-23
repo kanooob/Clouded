@@ -77,15 +77,41 @@ object BackupPathSpec {
         return trimmed.ifBlank { DEFAULT_EXTENSION }
     }
 
+    fun sanitizeDeviceShortId(raw: String?): String {
+        val cleaned = raw.orEmpty()
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]"), "")
+            .take(8)
+        return cleaned
+    }
+
     fun buildFileName(
         timestampSeconds: Long,
         appName: String?,
         fallbackPackage: String,
         extension: String?,
+        deviceShortId: String? = null,
+        uniqueSuffix: String? = null,
     ): String {
         val normalizedApp = sanitizeAppName(appName, fallbackPackage)
         val normalizedExt = sanitizeExtension(extension)
-        return "$timestampSeconds-$normalizedApp.$normalizedExt"
+        val safeDevice = sanitizeDeviceShortId(deviceShortId)
+        val safeSuffix = uniqueSuffix.orEmpty()
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]"), "")
+            .take(6)
+        return when {
+            safeDevice.isNotEmpty() && safeSuffix.isNotEmpty() ->
+                "$timestampSeconds-$safeDevice-$safeSuffix-$normalizedApp.$normalizedExt"
+            safeDevice.isNotEmpty() ->
+                "$timestampSeconds-$safeDevice-$normalizedApp.$normalizedExt"
+            safeSuffix.isNotEmpty() ->
+                "$timestampSeconds-$safeSuffix-$normalizedApp.$normalizedExt"
+            else ->
+                "$timestampSeconds-$normalizedApp.$normalizedExt"
+        }
     }
 
     private val FOLDER_SEGMENT_REGEX = Regex("[^a-zA-Z0-9._-]")
@@ -153,12 +179,27 @@ object BackupPathSpec {
     }
 
     const val SIDECAR_SHA256_EXTENSION = ".sha256"
+    const val SIDECAR_MANIFEST_EXTENSION = ".manifest.json"
     private val SHA256_HEX_REGEX = Regex("^[a-fA-F0-9]{64}$")
 
     fun isSidecarFile(fileName: String?): Boolean =
-        fileName?.endsWith(SIDECAR_SHA256_EXTENSION, ignoreCase = true) == true
+        fileName?.endsWith(SIDECAR_SHA256_EXTENSION, ignoreCase = true) == true ||
+            fileName?.endsWith(SIDECAR_MANIFEST_EXTENSION, ignoreCase = true) == true ||
+            isTempFile(fileName)
+
+    fun isTempFile(fileName: String?): Boolean {
+        val lower = fileName?.lowercase(Locale.ROOT) ?: return false
+        return lower.endsWith(".part") || lower.endsWith(".tmp")
+    }
 
     fun sidecarSha256Name(fileName: String): String = "$fileName$SIDECAR_SHA256_EXTENSION"
+
+    fun manifestFileName(fileName: String): String = "$fileName$SIDECAR_MANIFEST_EXTENSION"
+
+    fun tempUploadName(fileName: String, token: String): String {
+        val safeToken = token.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16).ifBlank { "tmp" }
+        return ".$fileName.$safeToken.part"
+    }
 
     fun normalizeSha256Hex(raw: String?): String? {
         val cleaned = raw?.trim().orEmpty()
@@ -176,5 +217,30 @@ object BackupPathSpec {
         val dashIdx = fileName.indexOf('-')
         if (dashIdx <= 0) return null
         return fileName.substring(0, dashIdx).toLongOrNull()
+    }
+
+    /**
+     * Normalise un préfixe horodaté (10 chiffres = secondes historiques, >=12 chiffres = millisecondes)
+     * en millisecondes epoch pour un tri cohérent entre anciens et nouveaux fichiers.
+     */
+    fun extractTimestampMillis(fileName: String): Long {
+        val raw = extractUnixTimestampPrefix(fileName) ?: return 0L
+        return if (raw < 100_000_000_000L) raw * 1000L else raw
+    }
+
+    /**
+     * Extrait l'identifiant court d'appareil depuis `<ts>-<dev8>-<rand>-<app>.<ext>`.
+     * Retourne null pour les fichiers historiques `<ts>-<app>.<ext>`.
+     */
+    fun extractDeviceShortId(fileName: String): String? {
+        val parts = fileName.split('-')
+        if (parts.size < 4) return null
+        if (parts[0].toLongOrNull() == null) return null
+        val candidate = parts[1].lowercase(Locale.ROOT)
+        return if (candidate.length in 6..8 && candidate.all { it in 'a'..'z' || it in '0'..'9' }) {
+            candidate
+        } else {
+            null
+        }
     }
 }

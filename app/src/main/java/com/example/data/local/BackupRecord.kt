@@ -33,4 +33,10 @@ data class BackupRecord(
     val sha256: String? = null,
     val errorMessage: String? = null,
     val updatedAtMillis: Long = System.currentTimeMillis(),
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val destinationMode: String = "",
+    val destinationFingerprint: String = "",
+    val storedSha256: String? = null,
+    val isEncrypted: Boolean = false,
 )

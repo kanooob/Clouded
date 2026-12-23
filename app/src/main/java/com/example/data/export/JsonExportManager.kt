@@ -16,7 +16,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -126,15 +128,52 @@ object JsonExportManager {
         isLenient = true
     }
 
+    const val CURRENT_SCHEMA_VERSION = 1
+    const val MAX_IMPORT_BYTES = 5L * 1024L * 1024L
+
     fun suggestedFileName(prefix: String = "clouded-export"): String {
         val formatter = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
         return "$prefix-${formatter.format(Date())}.json"
     }
 
+    fun readJsonWithLimit(
+        inputStream: InputStream,
+        maxBytes: Long = MAX_IMPORT_BYTES,
+    ): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = inputStream.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException(
+                    "Fichier JSON trop volumineux (limite : ${maxBytes / (1024 * 1024)} Mio).",
+                )
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     fun parseExportJson(jsonContent: String): Result<CloudedJsonExport> = runCatching {
+        val byteCount = jsonContent.toByteArray(Charsets.UTF_8).size.toLong()
+        require(byteCount <= MAX_IMPORT_BYTES) {
+            "Fichier JSON trop volumineux (limite : ${MAX_IMPORT_BYTES / (1024 * 1024)} Mio)."
+        }
         val parsed = parseJson.decodeFromString<CloudedJsonExport>(jsonContent.trim())
         require(parsed.format == "clouded_export") {
             "Ce fichier n'est pas une sauvegarde JSON Clouded valide."
+        }
+        require(parsed.schemaVersion in 1..CURRENT_SCHEMA_VERSION) {
+            "Version de schéma JSON non prise en charge (v${parsed.schemaVersion}, max supportée : v$CURRENT_SCHEMA_VERSION)."
+        }
+        require(parsed.vaultUser.isNotBlank()) {
+            "Le fichier JSON ne contient pas de nom d'utilisateur de coffre valide."
+        }
+        require(StorageMode.entries.any { it.name == parsed.storageSummary.activeMode }) {
+            "Mode de stockage inconnu dans l'export JSON : ${parsed.storageSummary.activeMode}."
         }
         parsed
     }
@@ -147,7 +186,7 @@ object JsonExportManager {
             val stream = context.contentResolver.openInputStream(sourceUri)
                 ?: throw IllegalStateException("Impossible d'ouvrir le fichier sélectionné.")
             stream.use { input ->
-                input.bufferedReader(Charsets.UTF_8).readText()
+                readJsonWithLimit(input, MAX_IMPORT_BYTES)
             }
         }
     }

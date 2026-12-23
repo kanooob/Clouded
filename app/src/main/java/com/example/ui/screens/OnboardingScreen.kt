@@ -78,9 +78,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
+import com.example.data.remote.TransportSecurity
 import com.example.domain.BackupPathSpec
 import com.example.ui.components.BackupFolderSelectorContent
 import com.example.ui.components.CloudDavConfigForm
+import com.example.ui.components.InsecureHttpWarningSection
+import com.example.ui.components.JsonImportConfirmDialog
 import com.example.ui.components.NfsConfigForm
 import com.example.ui.components.RemoteFolderPickerDialog
 import com.example.ui.components.S3ConfigForm
@@ -106,7 +109,7 @@ fun OnboardingScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            viewModel.restoreFromBackupUri(uri, onRestored = onCompleted)
+            viewModel.prepareImportFromBackupUri(uri)
         }
     }
 
@@ -268,6 +271,7 @@ fun OnboardingScreen(
                                 onS3PrefixChange = viewModel::updateS3Prefix,
                                 onS3ForcePathStyleChange = viewModel::updateS3ForcePathStyle,
                                 onWifiOnlyChange = viewModel::updateWifiOnly,
+                                onAllowInsecureLocalHttpChange = viewModel::updateAllowInsecureLocalHttp,
                                 onTestConnection = viewModel::testConnection,
                             )
 
@@ -386,6 +390,15 @@ fun OnboardingScreen(
                 showRemoteFolderPicker = false
             },
             onDismiss = { showRemoteFolderPicker = false },
+        )
+    }
+
+    state.pendingImportPreview?.let { preview ->
+        JsonImportConfirmDialog(
+            export = preview,
+            isImporting = state.isRestoring,
+            onConfirm = { viewModel.confirmPendingImport(onRestored = onCompleted) },
+            onDismiss = viewModel::cancelPendingImport,
         )
     }
 }
@@ -559,6 +572,7 @@ private fun StorageSetupStep(
     onS3PrefixChange: (String) -> Unit,
     onS3ForcePathStyleChange: (Boolean) -> Unit,
     onWifiOnlyChange: (Boolean) -> Unit,
+    onAllowInsecureLocalHttpChange: (Boolean) -> Unit,
     onTestConnection: () -> Unit,
 ) {
     var passwordVisible by remember { mutableStateOf(false) }
@@ -678,6 +692,14 @@ private fun StorageSetupStep(
                                 .fillMaxWidth()
                                 .testTag("onboarding_webdav_url_input"),
                         )
+                        if (TransportSecurity.isInsecureHttpUrl(draft.webDavUrl) || draft.allowInsecureLocalHttp) {
+                            InsecureHttpWarningSection(
+                                urlValue = draft.webDavUrl,
+                                checked = draft.allowInsecureLocalHttp,
+                                onCheckedChange = onAllowInsecureLocalHttpChange,
+                                tag = "onboarding_webdav_allow_http_switch",
+                            )
+                        }
                         OutlinedTextField(
                             value = draft.username,
                             onValueChange = onUsernameChange,
@@ -758,6 +780,8 @@ private fun StorageSetupStep(
                         onTestConnection = onTestConnection,
                         onSave = onTestConnection,
                         tagPrefix = "onboarding_nextcloud",
+                        allowInsecureLocalHttp = draft.allowInsecureLocalHttp,
+                        onAllowInsecureLocalHttpChange = onAllowInsecureLocalHttpChange,
                     )
                     OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
                     OnboardingConnectionFeedback(testState)
@@ -779,6 +803,8 @@ private fun StorageSetupStep(
                         onTestConnection = onTestConnection,
                         onSave = onTestConnection,
                         tagPrefix = "onboarding_owncloud",
+                        allowInsecureLocalHttp = draft.allowInsecureLocalHttp,
+                        onAllowInsecureLocalHttpChange = onAllowInsecureLocalHttpChange,
                     )
                     OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
                     OnboardingConnectionFeedback(testState)
@@ -798,6 +824,7 @@ private fun StorageSetupStep(
                         onPasswordChange = onSmbPasswordChange,
                         onTestConnection = onTestConnection,
                         onSave = onTestConnection,
+                        onAllowInsecureLocalHttpChange = onAllowInsecureLocalHttpChange,
                     )
                     OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
                     OnboardingConnectionFeedback(testState)

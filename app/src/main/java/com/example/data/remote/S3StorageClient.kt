@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import android.util.Xml
 import com.example.data.prefs.VaultSettings
+import com.example.domain.BackupPathSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -27,6 +28,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.TreeMap
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -45,12 +47,11 @@ class S3StorageClient {
         .build()
 
     private fun validateSettings(settings: VaultSettings): HttpUrl {
-        val endpoint = settings.s3Endpoint.trim()
-        val parsed = endpoint.toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("Endpoint S3 invalide ou non configuré.")
-        if (parsed.scheme != "http" && parsed.scheme != "https") {
-            throw IllegalArgumentException("L'endpoint S3 doit utiliser HTTP ou HTTPS.")
-        }
+        val parsed = TransportSecurity.validateEndpointUrl(
+            rawUrl = settings.s3Endpoint,
+            allowInsecureLocalHttp = settings.allowInsecureLocalHttp,
+            label = "S3",
+        )
         if (settings.s3Bucket.isBlank()) {
             throw IllegalArgumentException("Le nom du bucket S3 est requis.")
         }
@@ -148,22 +149,30 @@ class S3StorageClient {
             if (!localFile.exists() || !localFile.isFile) {
                 throw IOException("Fichier local introuvable : ${localFile.name}")
             }
-            val key = objectKeyFor(settings, remoteRelativePath)
-            val url = buildObjectUrl(settings, baseEndpoint, key)
+            val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
+            val tempKey = objectKeyFor(settings, tempRelativePath)
+            val finalKey = objectKeyFor(settings, remoteRelativePath)
+            val tempUrl = buildObjectUrl(settings, baseEndpoint, tempKey)
             val payloadHash = sha256File(localFile)
             val body = StreamingFileRequestBody(localFile, OCTET_STREAM_MEDIA_TYPE)
-            val request = signRequest(
-                settings = settings,
-                method = "PUT",
-                url = url,
-                body = body,
-                contentType = "application/octet-stream",
-                payloadHash = payloadHash,
-            )
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("Échec PUT S3 (${response.code} ${response.message})")
+            try {
+                val putReq = signRequest(
+                    settings = settings,
+                    method = "PUT",
+                    url = tempUrl,
+                    body = body,
+                    contentType = "application/octet-stream",
+                    payloadHash = payloadHash,
+                )
+                client.newCall(putReq).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Échec PUT temporaire S3 (${response.code} ${response.message})")
+                    }
                 }
+                copyObjectAndDeleteTemp(settings, baseEndpoint, tempKey, finalKey)
+            } catch (e: Exception) {
+                runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
+                throw e
             }
         }
     }
@@ -175,24 +184,108 @@ class S3StorageClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
-            val key = objectKeyFor(settings, remoteRelativePath)
-            val url = buildObjectUrl(settings, baseEndpoint, key)
+            val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
+            val tempKey = objectKeyFor(settings, tempRelativePath)
+            val finalKey = objectKeyFor(settings, remoteRelativePath)
+            val tempUrl = buildObjectUrl(settings, baseEndpoint, tempKey)
             val payloadHash = sha256Hex(content)
             val body = content.toRequestBody(TEXT_PLAIN_MEDIA_TYPE)
-            val request = signRequest(
-                settings = settings,
-                method = "PUT",
-                url = url,
-                body = body,
-                contentType = "text/plain; charset=utf-8",
-                payloadHash = payloadHash,
-            )
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("Échec PUT empreinte S3 (${response.code} ${response.message})")
+            try {
+                val putReq = signRequest(
+                    settings = settings,
+                    method = "PUT",
+                    url = tempUrl,
+                    body = body,
+                    contentType = "text/plain; charset=utf-8",
+                    payloadHash = payloadHash,
+                )
+                client.newCall(putReq).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Échec PUT métadonnée temporaire S3 (${response.code} ${response.message})")
+                    }
                 }
+                copyObjectAndDeleteTemp(settings, baseEndpoint, tempKey, finalKey)
+            } catch (e: Exception) {
+                runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
+                throw e
             }
         }
+    }
+
+    suspend fun headObjectSize(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseEndpoint = validateSettings(settings)
+            val key = objectKeyFor(settings, remoteRelativePath)
+            val url = buildObjectUrl(settings, baseEndpoint, key)
+            val req = signRequest(
+                settings = settings,
+                method = "HEAD",
+                url = url,
+                body = null,
+                contentType = null,
+                payloadHash = EMPTY_SHA256,
+            )
+            client.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec HEAD S3 (${response.code} ${response.message})")
+                }
+                response.header("Content-Length")?.toLongOrNull() ?: -1L
+            }
+        }
+    }
+
+    private fun buildTempSiblingPath(remoteRelativePath: String): String {
+        val normalized = remoteRelativePath.replace('\\', '/').trim('/')
+        val parent = normalized.substringBeforeLast('/', missingDelimiterValue = "")
+        val fileName = normalized.substringAfterLast('/')
+        val tempName = BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8))
+        return if (parent.isEmpty()) tempName else "$parent/$tempName"
+    }
+
+    private fun copyObjectAndDeleteTemp(
+        settings: VaultSettings,
+        baseEndpoint: HttpUrl,
+        tempKey: String,
+        finalKey: String,
+    ) {
+        val bucket = settings.s3Bucket.trim().trim('/')
+        val encodedCopySource = "/$bucket/" + tempKey.split('/').joinToString("/") { awsEncode(it) }
+        val destUrl = buildObjectUrl(settings, baseEndpoint, finalKey)
+        val copyRequest = signRequest(
+            settings = settings,
+            method = "PUT",
+            url = destUrl,
+            body = EMPTY_REQUEST_BODY,
+            contentType = null,
+            payloadHash = EMPTY_SHA256,
+            extraHeaders = mapOf("x-amz-copy-source" to encodedCopySource),
+        )
+        client.newCall(copyRequest).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Échec CopyObject S3 (${response.code} ${response.message})")
+            }
+        }
+        runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
+    }
+
+    private fun deleteObjectByKey(
+        settings: VaultSettings,
+        baseEndpoint: HttpUrl,
+        key: String,
+    ) {
+        val delUrl = buildObjectUrl(settings, baseEndpoint, key)
+        val delReq = signRequest(
+            settings = settings,
+            method = "DELETE",
+            url = delUrl,
+            body = null,
+            contentType = null,
+            payloadHash = EMPTY_SHA256,
+        )
+        client.newCall(delReq).execute().close()
     }
 
     suspend fun downloadSmallText(

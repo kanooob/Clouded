@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 /**
  * Client NFSv3 pur Java (sans root) basé sur com.emc.ecs:nfs-client.
@@ -122,15 +123,26 @@ class NfsStorageClient {
             if (parentSegments.isNotEmpty()) {
                 ensureDirectories(nfs, parentSegments)
             }
-            val target = Nfs3File(nfs, normalizeNfsPath(remoteRelativePath))
-            if (!target.exists()) {
-                target.createNewFile()
-            }
-            NfsFileOutputStream(target).use { dst ->
-                localFile.inputStream().use { src ->
-                    src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
-                    dst.flush()
+            val targetPath = normalizeNfsPath(remoteRelativePath)
+            val tempPath = buildTempSiblingNfsPath(targetPath)
+            val tempFile = Nfs3File(nfs, tempPath)
+            val target = Nfs3File(nfs, targetPath)
+            try {
+                if (!tempFile.exists()) {
+                    tempFile.createNewFile()
                 }
+                NfsFileOutputStream(tempFile).use { dst ->
+                    localFile.inputStream().use { src ->
+                        src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
+                        dst.flush()
+                    }
+                }
+                if (!tempFile.renameTo(target)) {
+                    throw IOException("Échec du renommage atomique NFS vers $targetPath.")
+                }
+            } catch (e: Exception) {
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+                throw e
             }
         }
     }
@@ -146,15 +158,47 @@ class NfsStorageClient {
             if (parentSegments.isNotEmpty()) {
                 ensureDirectories(nfs, parentSegments)
             }
-            val target = Nfs3File(nfs, normalizeNfsPath(remoteRelativePath))
-            if (!target.exists()) {
-                target.createNewFile()
-            }
-            NfsFileOutputStream(target).use { dst ->
-                dst.write(content.toByteArray(StandardCharsets.UTF_8))
-                dst.flush()
+            val targetPath = normalizeNfsPath(remoteRelativePath)
+            val tempPath = buildTempSiblingNfsPath(targetPath)
+            val tempFile = Nfs3File(nfs, tempPath)
+            val target = Nfs3File(nfs, targetPath)
+            try {
+                if (!tempFile.exists()) {
+                    tempFile.createNewFile()
+                }
+                NfsFileOutputStream(tempFile).use { dst ->
+                    dst.write(content.toByteArray(StandardCharsets.UTF_8))
+                    dst.flush()
+                }
+                if (!tempFile.renameTo(target)) {
+                    throw IOException("Échec du renommage atomique NFS vers $targetPath.")
+                }
+            } catch (e: Exception) {
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+                throw e
             }
         }
+    }
+
+    suspend fun getFileSize(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val nfs = connectNfs(settings)
+            val target = Nfs3File(nfs, normalizeNfsPath(remoteRelativePath))
+            if (!target.exists()) {
+                throw IOException("Fichier NFS introuvable : $remoteRelativePath")
+            }
+            target.length()
+        }
+    }
+
+    private fun buildTempSiblingNfsPath(targetPath: String): String {
+        val parent = targetPath.substringBeforeLast('/', missingDelimiterValue = "")
+        val fileName = targetPath.substringAfterLast('/')
+        val tempName = BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8))
+        return if (parent.isEmpty()) "/$tempName" else "$parent/$tempName"
     }
 
     suspend fun downloadSmallText(

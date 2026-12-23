@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.CloudedApplication
+import com.example.data.export.CloudedJsonExport
 import com.example.data.export.JsonExportManager
 import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
@@ -19,6 +20,7 @@ data class OnboardingUiState(
     val draft: VaultSettings = VaultSettings(),
     val connectionTest: ConnectionTestState = ConnectionTestState.Idle,
     val isRestoring: Boolean = false,
+    val pendingImportPreview: CloudedJsonExport? = null,
     val errorMessage: String? = null,
     val completedMessage: String? = null,
 )
@@ -274,6 +276,14 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    fun updateAllowInsecureLocalHttp(allow: Boolean) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(allowInsecureLocalHttp = allow),
+            connectionTest = ConnectionTestState.Idle,
+            errorMessage = null,
+        )
+    }
+
     fun updateDefaultFrequency(frequency: BackupScheduleFrequency) {
         _uiState.value = _uiState.value.copy(
             draft = _uiState.value.draft.copy(defaultScheduleFrequency = frequency),
@@ -365,7 +375,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun restoreFromBackupUri(uri: Uri, onRestored: () -> Unit) {
+    fun prepareImportFromBackupUri(uri: Uri) {
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isRestoring = true, errorMessage = null)
             val app = getApplication<CloudedApplication>()
@@ -385,16 +395,34 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 )
                 return@launch
             }
-            val restoreResult = backupRepo.restoreFromJsonExport(parseResult.getOrThrow())
+            _uiState.value = _uiState.value.copy(
+                isRestoring = false,
+                pendingImportPreview = parseResult.getOrThrow(),
+            )
+        }
+    }
+
+    fun cancelPendingImport() {
+        if (_uiState.value.isRestoring) return
+        _uiState.value = _uiState.value.copy(pendingImportPreview = null)
+    }
+
+    fun confirmPendingImport(onRestored: () -> Unit) {
+        val export = _uiState.value.pendingImportPreview ?: return
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(isRestoring = true, errorMessage = null)
+            val restoreResult = backupRepo.restoreFromJsonExport(export)
             if (restoreResult.isSuccess) {
                 _uiState.value = _uiState.value.copy(
                     isRestoring = false,
+                    pendingImportPreview = null,
                     completedMessage = restoreResult.getOrThrow(),
                 )
                 onRestored()
             } else {
                 _uiState.value = _uiState.value.copy(
                     isRestoring = false,
+                    pendingImportPreview = null,
                     errorMessage = restoreResult.exceptionOrNull()?.message ?: "Échec de la restauration.",
                 )
             }

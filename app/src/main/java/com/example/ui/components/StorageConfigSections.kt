@@ -20,6 +20,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
+import com.example.data.remote.TransportSecurity
 import com.example.domain.BackupPathSpec
 import com.example.ui.viewmodel.ConnectionTestState
 
@@ -228,6 +230,8 @@ fun CloudDavConfigForm(
     onTestConnection: () -> Unit,
     onSave: () -> Unit,
     tagPrefix: String,
+    allowInsecureLocalHttp: Boolean = false,
+    onAllowInsecureLocalHttpChange: ((Boolean) -> Unit)? = null,
 ) {
     var passwordVisible by remember { mutableStateOf(false) }
     val resolvedEndpoint = remember(urlValue, usernameValue) {
@@ -247,6 +251,15 @@ fun CloudDavConfigForm(
             .fillMaxWidth()
             .testTag("${tagPrefix}_url_input"),
     )
+
+    if (onAllowInsecureLocalHttpChange != null && (TransportSecurity.isInsecureHttpUrl(urlValue) || allowInsecureLocalHttp)) {
+        InsecureHttpWarningSection(
+            urlValue = urlValue,
+            checked = allowInsecureLocalHttp,
+            onCheckedChange = onAllowInsecureLocalHttpChange,
+            tag = "${tagPrefix}_allow_http_switch",
+        )
+    }
 
     OutlinedTextField(
         value = usernameValue,
@@ -546,6 +559,7 @@ fun S3ConfigForm(
     onForcePathStyleChange: (Boolean) -> Unit,
     onTestConnection: () -> Unit,
     onSave: () -> Unit,
+    onAllowInsecureLocalHttpChange: ((Boolean) -> Unit)? = null,
 ) {
     var secretVisible by remember { mutableStateOf(false) }
 
@@ -562,6 +576,15 @@ fun S3ConfigForm(
             .fillMaxWidth()
             .testTag("settings_s3_endpoint_input"),
     )
+
+    if (onAllowInsecureLocalHttpChange != null && (TransportSecurity.isInsecureHttpUrl(draft.s3Endpoint) || draft.allowInsecureLocalHttp)) {
+        InsecureHttpWarningSection(
+            urlValue = draft.s3Endpoint,
+            checked = draft.allowInsecureLocalHttp,
+            onCheckedChange = onAllowInsecureLocalHttpChange,
+            tag = "settings_s3_allow_http_switch",
+        )
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -668,6 +691,76 @@ fun S3ConfigForm(
         testTag = "settings_s3_test_button",
         saveTag = "settings_s3_save_button",
     )
+}
+
+@Composable
+fun InsecureHttpWarningSection(
+    urlValue: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    tag: String,
+) {
+    val host = remember(urlValue) {
+        urlValue.trim()
+            .removePrefix("http://")
+            .removePrefix("HTTP://")
+            .substringBefore('/')
+            .substringBefore(':')
+    }
+    val isPublicHttp = remember(urlValue, host) {
+        TransportSecurity.isInsecureHttpUrl(urlValue) &&
+            host.isNotBlank() &&
+            !TransportSecurity.isPrivateOrLocalHost(host)
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = "Avertissement HTTP non chiffré",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = if (isPublicHttp) {
+                        "HTTP non chiffré refusé vers un hôte public ($host). Utilisez https:// pour protéger vos identifiants et sauvegardes."
+                    } else {
+                        "Connexion HTTP non chiffrée : à réserver strictement à un réseau local de confiance (LAN privé). HTTPS est fortement recommandé."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Autoriser HTTP (réseau local de confiance)",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
+                Switch(
+                    checked = checked,
+                    onCheckedChange = onCheckedChange,
+                    modifier = Modifier.testTag(tag),
+                )
+            }
+        }
+    }
 }
 
 @Composable

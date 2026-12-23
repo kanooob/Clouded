@@ -21,6 +21,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.EnumSet
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -139,27 +140,44 @@ class SmbStorageClient {
                 throw IOException("Fichier local introuvable : ${localFile.name}")
             }
             val targetPath = toSmbPath(remoteRelativePath)
+            val tempPath = buildTempSiblingSmbPath(targetPath)
             val parentSegments = BackupPathSpec.extractParentFolderSegments(remoteRelativePath)
 
             withShare(settings) { share ->
                 if (parentSegments.isNotEmpty()) {
                     ensureDirectories(share, parentSegments)
                 }
-                val file = share.openFile(
-                    targetPath,
-                    EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
-                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                    SMB2ShareAccess.ALL,
-                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
-                    null,
-                )
-                file.use { remoteFile ->
-                    remoteFile.outputStream.use { dst ->
-                        localFile.inputStream().use { src ->
-                            src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
-                            dst.flush()
+                try {
+                    val file = share.openFile(
+                        tempPath,
+                        EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null,
+                    )
+                    file.use { remoteFile ->
+                        remoteFile.outputStream.use { dst ->
+                            localFile.inputStream().use { src ->
+                                src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
+                                dst.flush()
+                            }
                         }
                     }
+                    val toRename = share.openFile(
+                        tempPath,
+                        EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        null,
+                    )
+                    toRename.use { remoteFile ->
+                        remoteFile.rename(targetPath, true)
+                    }
+                } catch (e: Exception) {
+                    runCatching { if (share.fileExists(tempPath)) share.rm(tempPath) }
+                    throw e
                 }
             }
         }
@@ -172,6 +190,7 @@ class SmbStorageClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val targetPath = toSmbPath(remoteRelativePath)
+            val tempPath = buildTempSiblingSmbPath(targetPath)
             val parentSegments = BackupPathSpec.extractParentFolderSegments(remoteRelativePath)
             val bytes = content.toByteArray(StandardCharsets.UTF_8)
 
@@ -179,22 +198,60 @@ class SmbStorageClient {
                 if (parentSegments.isNotEmpty()) {
                     ensureDirectories(share, parentSegments)
                 }
-                val file = share.openFile(
-                    targetPath,
-                    EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
-                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                    SMB2ShareAccess.ALL,
-                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
-                    null,
-                )
-                file.use { remoteFile ->
-                    remoteFile.outputStream.use { dst ->
-                        dst.write(bytes)
-                        dst.flush()
+                try {
+                    val file = share.openFile(
+                        tempPath,
+                        EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null,
+                    )
+                    file.use { remoteFile ->
+                        remoteFile.outputStream.use { dst ->
+                            dst.write(bytes)
+                            dst.flush()
+                        }
                     }
+                    val toRename = share.openFile(
+                        tempPath,
+                        EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        null,
+                    )
+                    toRename.use { remoteFile ->
+                        remoteFile.rename(targetPath, true)
+                    }
+                } catch (e: Exception) {
+                    runCatching { if (share.fileExists(tempPath)) share.rm(tempPath) }
+                    throw e
                 }
             }
         }
+    }
+
+    suspend fun getFileSize(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetPath = toSmbPath(remoteRelativePath)
+            withShare(settings) { share ->
+                if (!share.fileExists(targetPath)) {
+                    throw IOException("Fichier SMB introuvable : $remoteRelativePath")
+                }
+                share.getFileInformation(targetPath).standardInformation.endOfFile
+            }
+        }
+    }
+
+    private fun buildTempSiblingSmbPath(targetPath: String): String {
+        val parent = targetPath.substringBeforeLast('\\', missingDelimiterValue = "")
+        val fileName = targetPath.substringAfterLast('\\')
+        val tempName = BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8))
+        return if (parent.isEmpty()) tempName else "$parent\\$tempName"
     }
 
     suspend fun downloadSmallText(

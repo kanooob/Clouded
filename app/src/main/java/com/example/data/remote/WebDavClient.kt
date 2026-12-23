@@ -28,6 +28,7 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -80,12 +81,11 @@ class WebDavClient {
 
     private fun validateAndResolve(settings: VaultSettings): ResolvedWebDavConfig {
         val config = settings.resolvedWebDavConfig()
-        val url = config.url.trim()
-        val parsed = url.toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("URL ${settings.storageMode.shortLabel} invalide ou non configurée.")
-        if (parsed.scheme != "http" && parsed.scheme != "https") {
-            throw IllegalArgumentException("Seuls les protocoles HTTP et HTTPS sont supportés.")
-        }
+        TransportSecurity.validateEndpointUrl(
+            rawUrl = config.url,
+            allowInsecureLocalHttp = settings.allowInsecureLocalHttp,
+            label = settings.storageMode.shortLabel,
+        )
         return config
     }
 
@@ -160,17 +160,27 @@ class WebDavClient {
                 throw IOException("Fichier local introuvable : ${localFile.name}")
             }
             val client = clientFor(config)
+            val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
+            val tempUrl = buildEndpointUrl(config.url, tempRelativePath, isDirectory = false)
             val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val streamingBody = StreamingFileRequestBody(localFile, OCTET_STREAM_MEDIA_TYPE)
-            val putRequest = Request.Builder()
-                .url(targetUrl)
-                .put(streamingBody)
-                .build()
 
-            client.newCall(putRequest).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("Échec PUT (${response.code} ${response.message})")
+            try {
+                val putRequest = Request.Builder()
+                    .url(tempUrl)
+                    .put(streamingBody)
+                    .build()
+                client.newCall(putRequest).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Échec PUT temporaire (${response.code} ${response.message})")
+                    }
                 }
+                moveFileAtomically(client, tempUrl, targetUrl)
+            } catch (e: Exception) {
+                runCatching {
+                    client.newCall(Request.Builder().url(tempUrl).delete().build()).execute().close()
+                }
+                throw e
             }
         }
     }
@@ -183,16 +193,69 @@ class WebDavClient {
         runCatching {
             val config = validateAndResolve(settings)
             val client = clientFor(config)
+            val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
+            val tempUrl = buildEndpointUrl(config.url, tempRelativePath, isDirectory = false)
             val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
-            val putRequest = Request.Builder()
-                .url(targetUrl)
-                .put(content.toRequestBody(TEXT_PLAIN_MEDIA_TYPE))
-                .build()
 
-            client.newCall(putRequest).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("Échec PUT empreinte (${response.code} ${response.message})")
+            try {
+                val putRequest = Request.Builder()
+                    .url(tempUrl)
+                    .put(content.toRequestBody(TEXT_PLAIN_MEDIA_TYPE))
+                    .build()
+                client.newCall(putRequest).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Échec PUT métadonnée temporaire (${response.code} ${response.message})")
+                    }
                 }
+                moveFileAtomically(client, tempUrl, targetUrl)
+            } catch (e: Exception) {
+                runCatching {
+                    client.newCall(Request.Builder().url(tempUrl).delete().build()).execute().close()
+                }
+                throw e
+            }
+        }
+    }
+
+    suspend fun headFileSize(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
+            val headRequest = Request.Builder()
+                .url(targetUrl)
+                .head()
+                .build()
+            client.newCall(headRequest).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec HEAD (${response.code} ${response.message})")
+                }
+                response.header("Content-Length")?.toLongOrNull() ?: -1L
+            }
+        }
+    }
+
+    private fun buildTempSiblingPath(remoteRelativePath: String): String {
+        val normalized = remoteRelativePath.replace('\\', '/').trim('/')
+        val parent = normalized.substringBeforeLast('/', missingDelimiterValue = "")
+        val fileName = normalized.substringAfterLast('/')
+        val tempName = BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8))
+        return if (parent.isEmpty()) tempName else "$parent/$tempName"
+    }
+
+    private fun moveFileAtomically(client: OkHttpClient, tempUrl: String, targetUrl: String) {
+        val moveRequest = Request.Builder()
+            .url(tempUrl)
+            .method("MOVE", EMPTY_BODY)
+            .header("Destination", targetUrl)
+            .header("Overwrite", "T")
+            .build()
+        client.newCall(moveRequest).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Échec MOVE atomique (${response.code} ${response.message})")
             }
         }
     }

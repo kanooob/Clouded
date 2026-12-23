@@ -13,9 +13,11 @@ import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 class LocalVaultStorage(
     private val context: Context,
@@ -205,45 +207,182 @@ class LocalVaultStorage(
                 rootFolder = settings.effectiveBackupFolder,
             )
             val bytes = normalizedSha.toByteArray(StandardCharsets.UTF_8)
+            saveSmallMetadataBytes(settings, segments, sidecarName, "text/plain", bytes)
+        }
+    }
+
+    suspend fun saveManifestJson(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        backupFileName: String,
+        manifestJson: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(BackupPathSpec.isSafeFileName(backupFileName)) { "Nom de fichier invalide." }
+            val manifestName = BackupPathSpec.manifestFileName(backupFileName)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
+            saveSmallMetadataBytes(
+                settings = settings,
+                segments = segments,
+                fileName = manifestName,
+                mimeType = "application/json",
+                bytes = manifestJson.toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+    }
+
+    suspend fun readManifestJson(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        backupFileName: String,
+        maxBytes: Int = MAX_MANIFEST_BYTES,
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(BackupPathSpec.isSafeFileName(backupFileName)) { "Nom de fichier invalide." }
+            val manifestName = BackupPathSpec.manifestFileName(backupFileName)
+            readSmallMetadataText(settings, vaultUser, systemName, packageId, manifestName, maxBytes)
+        }
+    }
+
+    suspend fun computeStoredFileStats(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        fileName: String,
+    ): Result<Pair<Long, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(BackupPathSpec.isSafeFileName(fileName)) { "Nom de fichier invalide." }
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
             val treeUri = parseTreeUri(settings)
-            if (treeUri != null) {
-                var currentDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                for (segment in segments) {
-                    currentDocId = ensureTreeDirectory(treeUri, currentDocId, segment)
-                        ?: throw IOException("Impossible de créer le dossier local : $segment")
+            val input = if (treeUri != null) {
+                val dirDocId = findTreeDirectory(treeUri, segments)
+                    ?: throw IOException("Dossier local introuvable pour $packageId")
+                val entry = listTreeChildren(treeUri, dirDocId)
+                    .firstOrNull { !it.isDirectory && it.name == fileName }
+                    ?: throw IOException("Sauvegarde introuvable : $fileName")
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
+                context.contentResolver.openInputStream(docUri)
+                    ?: throw IOException("Impossible de relire $fileName pour vérification.")
+            } else {
+                val root = internalVaultRoot()
+                val file = resolveConfinedFile(root, (segments + fileName).joinToString("/"))
+                if (!file.exists() || !file.isFile) {
+                    throw IOException("Sauvegarde introuvable : $fileName")
                 }
-                val existingFile = listTreeChildren(treeUri, currentDocId)
-                    .firstOrNull { !it.isDirectory && it.name == sidecarName }
-                val targetDocUri = if (existingFile != null) {
-                    DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFile.documentId)
-                } else {
-                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
-                    DocumentsContract.createDocument(
-                        context.contentResolver,
-                        parentUri,
-                        "text/plain",
-                        sidecarName,
-                    ) ?: throw IOException("Impossible de créer l'empreinte locale : $sidecarName")
+                file.inputStream()
+            }
+            input.use { src ->
+                val buf = ByteArray(STREAM_BUFFER_BYTES)
+                while (true) {
+                    val read = src.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                    total += read
                 }
-                val output = context.contentResolver.openOutputStream(targetDocUri, "wt")
-                    ?: throw IOException("Impossible d'écrire l'empreinte locale : $sidecarName")
-                output.use { dst ->
+            }
+            val sha = digest.digest().joinToString("") { "%02x".format(it) }
+            total to sha
+        }
+    }
+
+    private fun saveSmallMetadataBytes(
+        settings: VaultSettings,
+        segments: List<String>,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+    ) {
+        val treeUri = parseTreeUri(settings)
+        if (treeUri != null) {
+            var currentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            for (segment in segments) {
+                currentDocId = ensureTreeDirectory(treeUri, currentDocId, segment)
+                    ?: throw IOException("Impossible de créer le dossier local : $segment")
+            }
+            writeBytesToTreeAtomically(treeUri, currentDocId, fileName, mimeType, bytes)
+        } else {
+            val root = internalVaultRoot()
+            val folder = resolveConfinedFile(root, segments.joinToString("/")).apply { mkdirs() }
+            val destination = resolveConfinedFile(root, (segments + fileName).joinToString("/"))
+            val tempFile = File(folder, BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8)))
+            try {
+                tempFile.outputStream().use { dst ->
                     dst.write(bytes)
                     dst.flush()
                 }
-            } else {
-                val root = internalVaultRoot()
-                val folder = resolveConfinedFile(root, segments.joinToString("/")).apply { mkdirs() }
-                val destination = resolveConfinedFile(root, (segments + sidecarName).joinToString("/"))
-                val tempFile = File(folder, "$sidecarName.part")
-                tempFile.writeBytes(bytes)
-                if (destination.exists()) destination.delete()
+                if (tempFile.length() != bytes.size.toLong()) {
+                    throw IOException("Écriture incomplète de la métadonnée $fileName.")
+                }
                 if (!tempFile.renameTo(destination)) {
                     tempFile.copyTo(destination, overwrite = true)
                     tempFile.delete()
                 }
+            } catch (e: Exception) {
+                tempFile.delete()
+                throw e
             }
         }
+    }
+
+    private fun readSmallMetadataText(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        metadataFileName: String,
+        maxBytes: Int,
+    ): String? {
+        val segments = BackupPathSpec.buildRemoteFolderSegments(
+            vaultUser = vaultUser,
+            system = systemName,
+            packageId = packageId,
+            rootFolder = settings.effectiveBackupFolder,
+        )
+        val treeUri = parseTreeUri(settings)
+        return if (treeUri != null) {
+            val dirDocId = findTreeDirectory(treeUri, segments) ?: return null
+            val entry = listTreeChildren(treeUri, dirDocId)
+                .firstOrNull { !it.isDirectory && it.name == metadataFileName }
+                ?: return null
+            if (entry.sizeBytes > maxBytes) return null
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
+            val input = context.contentResolver.openInputStream(docUri) ?: return null
+            input.use { src -> readUtf8UpTo(src, maxBytes) }
+        } else {
+            val root = internalVaultRoot()
+            val file = resolveConfinedFile(root, (segments + metadataFileName).joinToString("/"))
+            if (!file.exists() || !file.isFile || file.length() > maxBytes) return null
+            file.inputStream().use { src -> readUtf8UpTo(src, maxBytes) }
+        }
+    }
+
+    private fun readUtf8UpTo(src: java.io.InputStream, maxBytes: Int): String? {
+        val buffer = ByteArray(maxBytes + 1)
+        var offset = 0
+        while (offset < buffer.size) {
+            val read = src.read(buffer, offset, buffer.size - offset)
+            if (read <= 0) break
+            offset += read
+        }
+        if (offset == 0 || offset > maxBytes) return null
+        return String(buffer, 0, offset, StandardCharsets.UTF_8)
     }
 
     suspend fun readSidecarSha256(
@@ -408,6 +547,7 @@ class LocalVaultStorage(
                 rootFolder = settings.effectiveBackupFolder,
             )
             val sidecarName = BackupPathSpec.sidecarSha256Name(fileName)
+            val manifestName = BackupPathSpec.manifestFileName(fileName)
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching
@@ -419,10 +559,12 @@ class LocalVaultStorage(
                         throw IOException("Impossible de supprimer $fileName")
                     }
                 }
-                val sidecarEntry = children.firstOrNull { !it.isDirectory && it.name == sidecarName }
-                if (sidecarEntry != null) {
-                    val sidecarUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, sidecarEntry.documentId)
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, sidecarUri) }
+                listOf(sidecarName, manifestName).forEach { metaName ->
+                    val metaEntry = children.firstOrNull { !it.isDirectory && it.name == metaName }
+                    if (metaEntry != null) {
+                        val metaUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, metaEntry.documentId)
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, metaUri) }
+                    }
                 }
             } else {
                 val root = internalVaultRoot()
@@ -430,9 +572,11 @@ class LocalVaultStorage(
                 if (targetFile.exists() && !targetFile.delete()) {
                     throw IOException("Impossible de supprimer $fileName")
                 }
-                val sidecarFile = resolveConfinedFile(root, (segments + sidecarName).joinToString("/"))
-                if (sidecarFile.exists()) {
-                    runCatching { sidecarFile.delete() }
+                listOf(sidecarName, manifestName).forEach { metaName ->
+                    val metaFile = resolveConfinedFile(root, (segments + metaName).joinToString("/"))
+                    if (metaFile.exists()) {
+                        runCatching { metaFile.delete() }
+                    }
                 }
             }
         }
@@ -489,22 +633,42 @@ class LocalVaultStorage(
         val root = internalVaultRoot()
         val folder = resolveConfinedFile(root, segments.joinToString("/")).apply { mkdirs() }
         val destination = resolveConfinedFile(root, (segments + fileName).joinToString("/"))
-        val tempFile = File(folder, "$fileName.part")
-        sourceFile.inputStream().use { src ->
-            tempFile.outputStream().use { dst ->
-                src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
-                dst.flush()
+        val tempFile = File(folder, BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8)))
+        try {
+            val expectedSize = sourceFile.length()
+            val written = sourceFile.inputStream().use { src ->
+                tempFile.outputStream().use { dst ->
+                    val count = src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
+                    dst.flush()
+                    count
+                }
             }
-        }
-        if (destination.exists()) {
-            destination.delete()
-        }
-        if (!tempFile.renameTo(destination)) {
-            tempFile.copyTo(destination, overwrite = true)
+            if (written != expectedSize) {
+                throw IOException("Écriture interne incomplète ($written / $expectedSize octets).")
+            }
+            if (!tempFile.renameTo(destination)) {
+                val backupOld = File(folder, "$fileName.old.${UUID.randomUUID().toString().take(6)}.tmp")
+                val hadOld = destination.exists() && destination.renameTo(backupOld)
+                try {
+                    tempFile.copyTo(destination, overwrite = false)
+                    tempFile.delete()
+                    if (hadOld) backupOld.delete()
+                } catch (e: Exception) {
+                    if (hadOld && !destination.exists()) backupOld.renameTo(destination)
+                    throw e
+                }
+            }
+        } catch (e: Exception) {
             tempFile.delete()
+            throw e
         }
     }
 
+    /**
+     * Écriture SAF sans troncature sur place : crée systématiquement un nouveau document temporaire,
+     * vérifie le nombre d'octets écrits, puis renomme atomiquement vers le nom final (et ne supprime
+     * un éventuel ancien document du même nom qu'après validation complète du nouveau).
+     */
     private fun saveToTree(
         treeUri: Uri,
         segments: List<String>,
@@ -516,28 +680,97 @@ class LocalVaultStorage(
             currentDocId = ensureTreeDirectory(treeUri, currentDocId, segment)
                 ?: throw IOException("Impossible de créer le dossier local : $segment")
         }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
+        val tempName = BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8))
+        val tempDocUri = DocumentsContract.createDocument(
+            context.contentResolver,
+            parentUri,
+            "application/octet-stream",
+            tempName,
+        ) ?: throw IOException("Impossible de créer le fichier temporaire local : $tempName")
 
-        val existingFile = listTreeChildren(treeUri, currentDocId)
-            .firstOrNull { !it.isDirectory && it.name == fileName }
-        val targetDocUri = if (existingFile != null) {
-            DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFile.documentId)
-        } else {
-            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
-            DocumentsContract.createDocument(
-                context.contentResolver,
-                parentUri,
-                "application/octet-stream",
-                fileName,
-            ) ?: throw IOException("Impossible de créer le fichier local : $fileName")
+        try {
+            val expectedSize = sourceFile.length()
+            val output = context.contentResolver.openOutputStream(tempDocUri, "w")
+                ?: throw IOException("Impossible d'ouvrir le fichier temporaire local : $tempName")
+            val written = output.use { dst ->
+                sourceFile.inputStream().use { src ->
+                    val count = src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
+                    dst.flush()
+                    count
+                }
+            }
+            if (written != expectedSize) {
+                throw IOException("Écriture SAF incomplète ($written / $expectedSize octets).")
+            }
+            commitTempTreeDocument(treeUri, currentDocId, tempDocUri, fileName)
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, tempDocUri) }
+            throw e
         }
+    }
 
-        val output = context.contentResolver.openOutputStream(targetDocUri, "wt")
-            ?: throw IOException("Impossible d'écrire dans le fichier local : $fileName")
-        output.use { dst ->
-            sourceFile.inputStream().use { src ->
-                src.copyTo(dst, bufferSize = STREAM_BUFFER_BYTES)
+    private fun writeBytesToTreeAtomically(
+        treeUri: Uri,
+        parentDocId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+    ) {
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val tempName = BackupPathSpec.tempUploadName(fileName, UUID.randomUUID().toString().take(8))
+        val tempDocUri = DocumentsContract.createDocument(
+            context.contentResolver,
+            parentUri,
+            mimeType,
+            tempName,
+        ) ?: throw IOException("Impossible de créer le fichier temporaire local : $tempName")
+        try {
+            val output = context.contentResolver.openOutputStream(tempDocUri, "w")
+                ?: throw IOException("Impossible d'ouvrir le fichier temporaire local : $tempName")
+            output.use { dst ->
+                dst.write(bytes)
                 dst.flush()
             }
+            commitTempTreeDocument(treeUri, parentDocId, tempDocUri, fileName)
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, tempDocUri) }
+            throw e
+        }
+    }
+
+    private fun commitTempTreeDocument(
+        treeUri: Uri,
+        parentDocId: String,
+        tempDocUri: Uri,
+        finalName: String,
+    ) {
+        val existingFile = listTreeChildren(treeUri, parentDocId)
+            .firstOrNull { !it.isDirectory && it.name == finalName }
+        var backupOldUri: Uri? = null
+        if (existingFile != null) {
+            val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFile.documentId)
+            val asideName = ".$finalName.old.${UUID.randomUUID().toString().take(6)}.tmp"
+            backupOldUri = runCatching {
+                DocumentsContract.renameDocument(context.contentResolver, existingUri, asideName)
+            }.getOrNull()
+        }
+        val renamedUri = try {
+            DocumentsContract.renameDocument(context.contentResolver, tempDocUri, finalName)
+        } catch (e: Exception) {
+            if (backupOldUri != null) {
+                runCatching { DocumentsContract.renameDocument(context.contentResolver, backupOldUri, finalName) }
+            }
+            throw IOException("Impossible de renommer le fichier temporaire vers $finalName.", e)
+        }
+        if (renamedUri == null) {
+            if (backupOldUri != null) {
+                runCatching { DocumentsContract.renameDocument(context.contentResolver, backupOldUri, finalName) }
+            }
+            throw IOException("Impossible de finaliser le renommage SAF vers $finalName.")
+        }
+        if (backupOldUri != null) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, backupOldUri) }
         }
     }
 
@@ -642,5 +875,6 @@ class LocalVaultStorage(
         private const val INTERNAL_VAULT_FOLDER = "local_vault"
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val MAX_SIDECAR_BYTES = 256
+        private const val MAX_MANIFEST_BYTES = 8 * 1024
     }
 }

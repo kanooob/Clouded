@@ -55,4 +55,34 @@ interface BackupDao {
         remotePath: String,
         updatedAtMillis: Long = System.currentTimeMillis(),
     )
+
+    @Query(
+        "SELECT COALESCE(SUM(fileSizeBytes), 0) FROM backup_records " +
+            "WHERE callingPackage = :packageName AND direction = 'UPLOAD' AND status != 'ERROR'"
+    )
+    suspend fun getUsedBytesForPackage(packageName: String): Long
+
+    @Query(
+        "SELECT * FROM backup_records " +
+            "WHERE callingPackage = :packageName " +
+            "AND systemName = :systemName " +
+            "AND vaultUser = :vaultUser " +
+            "AND deviceId = :deviceId " +
+            "AND destinationFingerprint = :destinationFingerprint " +
+            "AND sha256 = :sha256 " +
+            "AND direction = 'UPLOAD' " +
+            "AND status = 'SYNCED' " +
+            "ORDER BY timestampSeconds DESC, id DESC LIMIT 1"
+    )
+    suspend fun findSyncedDuplicate(
+        packageName: String,
+        systemName: String,
+        vaultUser: String,
+        deviceId: String,
+        destinationFingerprint: String,
+        sha256: String,
+    ): BackupRecord?
+
+    @Query("SELECT * FROM backup_records WHERE status IN ('PENDING', 'IN_PROGRESS')")
+    suspend fun getActiveTransfers(): List<BackupRecord>
 }

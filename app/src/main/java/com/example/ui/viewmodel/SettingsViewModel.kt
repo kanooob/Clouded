@@ -1,21 +1,27 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.CloudedApplication
+import com.example.data.crypto.BackupCipher
+import com.example.data.export.CloudedJsonExport
+import com.example.data.export.JsonExportManager
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupRecord
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import com.example.domain.BackupPathSpec
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface ConnectionTestState {
     data object Idle : ConnectionTestState
@@ -29,6 +35,13 @@ data class RenameVaultUserPrompt(
     val newUser: String,
     val backupFolder: String,
     val saveAllSettingsAfter: Boolean = false,
+)
+
+data class DestinationChangeWarning(
+    val title: String,
+    val message: String,
+    val pendingMode: StorageMode? = null,
+    val pendingSaveAll: Boolean = false,
 )
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
@@ -59,6 +72,26 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val _savedConfirmation = MutableStateFlow<String?>(null)
     val savedConfirmation: StateFlow<String?> = _savedConfirmation.asStateFlow()
+
+    val cryptoError: StateFlow<String?> = settingsRepo.cryptoError
+
+    private val _pendingOneTimeRecoveryKey = MutableStateFlow<String?>(null)
+    val pendingOneTimeRecoveryKey: StateFlow<String?> = _pendingOneTimeRecoveryKey.asStateFlow()
+
+    private val _encryptionBusy = MutableStateFlow(false)
+    val encryptionBusy: StateFlow<Boolean> = _encryptionBusy.asStateFlow()
+
+    private val _encryptionError = MutableStateFlow<String?>(null)
+    val encryptionError: StateFlow<String?> = _encryptionError.asStateFlow()
+
+    private val _pendingImportPreview = MutableStateFlow<CloudedJsonExport?>(null)
+    val pendingImportPreview: StateFlow<CloudedJsonExport?> = _pendingImportPreview.asStateFlow()
+
+    private val _isImportingJson = MutableStateFlow(false)
+    val isImportingJson: StateFlow<Boolean> = _isImportingJson.asStateFlow()
+
+    private val _pendingDestinationWarning = MutableStateFlow<DestinationChangeWarning?>(null)
+    val pendingDestinationWarning: StateFlow<DestinationChangeWarning?> = _pendingDestinationWarning.asStateFlow()
 
     val appPolicies: StateFlow<List<AppPolicyEntity>> = backupRepo.observeAppPolicies()
         .stateIn(
@@ -178,10 +211,64 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _savedConfirmation.value = "Dossier de sauvegarde : $sanitized/"
     }
 
+    fun updateDeviceName(name: String) {
+        _draftSettings.value = _draftSettings.value.copy(deviceName = name)
+    }
+
+    fun applyDeviceName(name: String) {
+        val cleaned = name.trim().ifBlank { VaultSettings.defaultDeviceName() }
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(deviceName = cleaned))
+        _savedConfirmation.value = "Nom de l'appareil : $cleaned"
+    }
+
     fun updateStorageMode(mode: StorageMode) {
+        val currentSaved = settingsRepo.currentSettings()
+        if (currentSaved.storageMode == mode) return
+        val existingCount = allTransfers.value.size
+        if (existingCount > 0) {
+            val activeCount = allTransfers.value.count {
+                it.status == com.example.data.local.TransferStatus.PENDING ||
+                    it.status == com.example.data.local.TransferStatus.IN_PROGRESS
+            }
+            _pendingDestinationWarning.value = DestinationChangeWarning(
+                title = "Changer de mode de stockage ?",
+                message = buildString {
+                    append("Vous passez de ${currentSaved.storageMode.displayName} à ${mode.displayName} alors que $existingCount sauvegarde(s) existent déjà.")
+                    if (activeCount > 0) {
+                        append(" $activeCount transfert(s) en attente resteront liés à leur destination d'origine.")
+                    }
+                    append(" Les sauvegardes déjà stockées ne sont pas déplacées automatiquement.")
+                },
+                pendingMode = mode,
+            )
+            return
+        }
         persistKeepingSavedVaultUser(_draftSettings.value.copy(storageMode = mode))
         _connectionTest.value = ConnectionTestState.Idle
         _savedConfirmation.value = "Mode activé : ${mode.displayName}."
+    }
+
+    fun confirmDestinationChange() {
+        val warning = _pendingDestinationWarning.value ?: return
+        _pendingDestinationWarning.value = null
+        val mode = warning.pendingMode
+        if (mode != null) {
+            persistKeepingSavedVaultUser(_draftSettings.value.copy(storageMode = mode))
+            _connectionTest.value = ConnectionTestState.Idle
+            _savedConfirmation.value = "Mode activé : ${mode.displayName}."
+        } else if (warning.pendingSaveAll) {
+            val newUser = BackupPathSpec.sanitizeUser(_draftSettings.value.vaultUser)
+            val toSave = _draftSettings.value.copy(vaultUser = newUser)
+            settingsRepo.updateSettings(toSave)
+            val refreshed = settingsRepo.currentSettings()
+            _draftSettings.value = refreshed
+            _savedVaultUser.value = refreshed.vaultUser
+            _savedConfirmation.value = "Configuration chiffrée enregistrée."
+        }
+    }
+
+    fun cancelDestinationChange() {
+        _pendingDestinationWarning.value = null
     }
 
     fun updateLocalTreeUri(uriString: String) {
@@ -344,6 +431,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         persistKeepingSavedVaultUser(_draftSettings.value.copy(wifiOnly = wifiOnly))
     }
 
+    fun updateAllowInsecureLocalHttp(allow: Boolean) {
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(allowInsecureLocalHttp = allow))
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
     fun updateDefaultScheduleFrequency(frequency: com.example.data.local.BackupScheduleFrequency) {
         persistKeepingSavedVaultUser(_draftSettings.value.copy(defaultScheduleFrequency = frequency))
         _savedConfirmation.value = "Fréquence par défaut : ${frequency.label}."
@@ -370,7 +462,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             requestApplyVaultUser(saveAllSettingsAfter = true)
             return
         }
+        val currentSaved = settingsRepo.currentSettings()
         val toSave = _draftSettings.value.copy(vaultUser = newUser)
+        val existingCount = allTransfers.value.size
+        if (existingCount > 0 && currentSaved.destinationFingerprint() != toSave.destinationFingerprint()) {
+            _pendingDestinationWarning.value = DestinationChangeWarning(
+                title = "Modifier la destination du serveur ?",
+                message = "Vous modifiez l'adresse ou le dossier de destination alors que $existingCount sauvegarde(s) existent. Les transferts déjà déposés resteront liés à l'ancienne destination pour éviter tout mélange.",
+                pendingSaveAll = true,
+            )
+            return
+        }
         settingsRepo.updateSettings(toSave)
         val refreshed = settingsRepo.currentSettings()
         _draftSettings.value = refreshed
@@ -466,5 +568,218 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun clearSavedConfirmation() {
         _savedConfirmation.value = null
+    }
+
+    fun clearCryptoError() {
+        settingsRepo.clearCryptoError()
+    }
+
+    fun clearEncryptionError() {
+        _encryptionError.value = null
+    }
+
+    fun enableBackupEncryption(passphrase: String, confirmPassphrase: String) {
+        if (_encryptionBusy.value) return
+        if (passphrase.length < BackupCipher.MIN_PASSPHRASE_LENGTH) {
+            _encryptionError.value = "La phrase secrète doit contenir au moins ${BackupCipher.MIN_PASSPHRASE_LENGTH} caractères."
+            return
+        }
+        if (passphrase != confirmPassphrase) {
+            _encryptionError.value = "Les deux phrases secrètes ne correspondent pas."
+            return
+        }
+        viewModelScope.launch {
+            _encryptionBusy.value = true
+            _encryptionError.value = null
+            val result = runCatching {
+                val setup = withContext(Dispatchers.Default) {
+                    BackupCipher.generateSetup(passphrase)
+                }
+                val updated = _draftSettings.value.copy(
+                    vaultUser = _savedVaultUser.value,
+                    backupEncryptionEnabled = true,
+                    backupEncryptionSaltBase64 = setup.saltBase64,
+                    backupEncryptionKdfIterations = setup.kdfIterations,
+                    backupEncryptionWrappedKeyBase64 = setup.wrappedByPassphraseBase64,
+                    backupEncryptionRecoveryWrappedKeyBase64 = setup.wrappedByRecoveryBase64,
+                    backupEncryptionKeyCheckBase64 = setup.keyCheckBase64,
+                    backupEncryptionMasterKeyCachedBase64 = setup.masterKeyBase64,
+                )
+                settingsRepo.updateSettings(updated)
+                setup.recoveryKey
+            }
+            _encryptionBusy.value = false
+            if (result.isSuccess) {
+                val refreshed = settingsRepo.currentSettings()
+                _draftSettings.value = refreshed
+                _pendingOneTimeRecoveryKey.value = result.getOrThrow()
+                _savedConfirmation.value = "Chiffrement des sauvegardes activé (AES-256-GCM)."
+            } else {
+                _encryptionError.value = result.exceptionOrNull()?.message
+                    ?: "Impossible d'activer le chiffrement."
+            }
+        }
+    }
+
+    fun unlockBackupEncryption(secret: String, useRecoveryKey: Boolean) {
+        if (_encryptionBusy.value) return
+        val current = settingsRepo.currentSettings()
+        if (!current.isBackupEncryptionConfigured) {
+            _encryptionError.value = "Aucune configuration de chiffrement enregistrée."
+            return
+        }
+        viewModelScope.launch {
+            _encryptionBusy.value = true
+            _encryptionError.value = null
+            val result = runCatching {
+                val masterKey = withContext(Dispatchers.Default) {
+                    if (useRecoveryKey) {
+                        BackupCipher.unlockWithRecoveryKey(
+                            recoveryKey = secret,
+                            saltBase64 = current.backupEncryptionSaltBase64,
+                            kdfIterations = current.backupEncryptionKdfIterations,
+                            wrappedRecoveryKeyBase64 = current.backupEncryptionRecoveryWrappedKeyBase64,
+                            keyCheckBase64 = current.backupEncryptionKeyCheckBase64,
+                        )
+                    } else {
+                        BackupCipher.unlockWithPassphrase(
+                            passphrase = secret,
+                            saltBase64 = current.backupEncryptionSaltBase64,
+                            kdfIterations = current.backupEncryptionKdfIterations,
+                            wrappedKeyBase64 = current.backupEncryptionWrappedKeyBase64,
+                            keyCheckBase64 = current.backupEncryptionKeyCheckBase64,
+                        )
+                    }
+                }
+                settingsRepo.updateSettings(
+                    current.copy(
+                        backupEncryptionEnabled = true,
+                        backupEncryptionMasterKeyCachedBase64 = masterKey,
+                    ),
+                )
+            }
+            _encryptionBusy.value = false
+            if (result.isSuccess) {
+                _draftSettings.value = settingsRepo.currentSettings()
+                _savedConfirmation.value = "Clé de chiffrement déverrouillée."
+            } else {
+                _encryptionError.value = result.exceptionOrNull()?.message
+                    ?: "Échec du déverrouillage."
+            }
+        }
+    }
+
+    fun changeBackupPassphrase(
+        newPassphrase: String,
+        confirmPassphrase: String,
+    ) {
+        if (_encryptionBusy.value) return
+        val current = settingsRepo.currentSettings()
+        if (current.backupEncryptionMasterKeyCachedBase64.isBlank()) {
+            _encryptionError.value = "Déverrouillez d'abord la clé de chiffrement."
+            return
+        }
+        if (newPassphrase.length < BackupCipher.MIN_PASSPHRASE_LENGTH) {
+            _encryptionError.value = "La phrase secrète doit contenir au moins ${BackupCipher.MIN_PASSPHRASE_LENGTH} caractères."
+            return
+        }
+        if (newPassphrase != confirmPassphrase) {
+            _encryptionError.value = "Les deux phrases secrètes ne correspondent pas."
+            return
+        }
+        viewModelScope.launch {
+            _encryptionBusy.value = true
+            _encryptionError.value = null
+            val result = runCatching {
+                val setup = withContext(Dispatchers.Default) {
+                    BackupCipher.rewrapWithNewPassphrase(
+                        masterKeyBase64 = current.backupEncryptionMasterKeyCachedBase64,
+                        newPassphrase = newPassphrase,
+                    )
+                }
+                settingsRepo.updateSettings(
+                    current.copy(
+                        backupEncryptionEnabled = true,
+                        backupEncryptionSaltBase64 = setup.saltBase64,
+                        backupEncryptionKdfIterations = setup.kdfIterations,
+                        backupEncryptionWrappedKeyBase64 = setup.wrappedByPassphraseBase64,
+                        backupEncryptionRecoveryWrappedKeyBase64 = setup.wrappedByRecoveryBase64,
+                        backupEncryptionKeyCheckBase64 = setup.keyCheckBase64,
+                        backupEncryptionMasterKeyCachedBase64 = setup.masterKeyBase64,
+                    ),
+                )
+                setup.recoveryKey
+            }
+            _encryptionBusy.value = false
+            if (result.isSuccess) {
+                _draftSettings.value = settingsRepo.currentSettings()
+                _pendingOneTimeRecoveryKey.value = result.getOrThrow()
+                _savedConfirmation.value = "Phrase secrète mise à jour. Nouvelle clé de récupération générée."
+            } else {
+                _encryptionError.value = result.exceptionOrNull()?.message
+                    ?: "Impossible de modifier la phrase secrète."
+            }
+        }
+    }
+
+    fun disableBackupEncryption() {
+        val current = settingsRepo.currentSettings()
+        val updated = current.copy(backupEncryptionEnabled = false)
+        settingsRepo.updateSettings(updated)
+        _draftSettings.value = settingsRepo.currentSettings()
+        _encryptionError.value = null
+        _savedConfirmation.value = "Chiffrement désactivé pour les prochaines sauvegardes."
+    }
+
+    fun acknowledgeOneTimeRecoveryKey() {
+        _pendingOneTimeRecoveryKey.value = null
+    }
+
+    fun prepareImportFromUri(uri: Uri) {
+        if (_isImportingJson.value) return
+        viewModelScope.launch {
+            _isImportingJson.value = true
+            val app = getApplication<CloudedApplication>()
+            val readResult = JsonExportManager.readJsonFromUri(app, uri)
+            if (readResult.isFailure) {
+                _isImportingJson.value = false
+                _savedConfirmation.value = readResult.exceptionOrNull()?.message
+                    ?: "Impossible de lire ce fichier."
+                return@launch
+            }
+            val parseResult = JsonExportManager.parseExportJson(readResult.getOrThrow())
+            _isImportingJson.value = false
+            if (parseResult.isFailure) {
+                _savedConfirmation.value = parseResult.exceptionOrNull()?.message
+                    ?: "Fichier JSON invalide."
+                return@launch
+            }
+            _pendingImportPreview.value = parseResult.getOrThrow()
+        }
+    }
+
+    fun cancelPendingImport() {
+        if (_isImportingJson.value) return
+        _pendingImportPreview.value = null
+    }
+
+    fun confirmPendingImport() {
+        val export = _pendingImportPreview.value ?: return
+        if (_isImportingJson.value) return
+        viewModelScope.launch {
+            _isImportingJson.value = true
+            val result = backupRepo.restoreFromJsonExport(export)
+            _isImportingJson.value = false
+            _pendingImportPreview.value = null
+            if (result.isSuccess) {
+                val refreshed = settingsRepo.currentSettings()
+                _draftSettings.value = refreshed
+                _savedVaultUser.value = refreshed.vaultUser
+                _savedConfirmation.value = result.getOrThrow()
+            } else {
+                _savedConfirmation.value = result.exceptionOrNull()?.message
+                    ?: "Échec de l'import JSON."
+            }
+        }
     }
 }

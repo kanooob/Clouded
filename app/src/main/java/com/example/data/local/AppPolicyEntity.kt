@@ -35,4 +35,5 @@ data class AppPolicyEntity(
     val securityAlertMessage: String? = null,
     val pendingRequestTokenHash: String? = null,
     val pendingRequestExpiresAtMillis: Long = 0L,
+    val maxQuotaBytes: Long = 0L,
 )

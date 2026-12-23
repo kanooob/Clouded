@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import com.example.data.crypto.BackupCipher
+import com.example.data.crypto.BackupEncryptionLockedException
 import com.example.data.export.CloudedJsonExport
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppDatabase
@@ -23,11 +25,14 @@ import com.example.data.remote.S3StorageClient
 import com.example.data.remote.SmbStorageClient
 import com.example.data.remote.WebDavClient
 import com.example.data.remote.WebDavResource
+import com.example.domain.BackupManifest
 import com.example.domain.BackupPathSpec
 import com.example.ipc.BackupVaultContract
 import com.example.ipc.IpcSecurity
 import com.example.worker.BackupRequestWorker
 import com.example.worker.UploadWorker
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -35,6 +40,7 @@ import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 data class RemoteAppGroup(
     val packageId: String,
@@ -78,6 +84,8 @@ data class BackupFingerprint(
 class BackupNotFoundException(message: String) : IOException(message)
 class BackupSizeLimitException(message: String) : IOException(message)
 class BackupIntegrityException(message: String) : SecurityException(message)
+class BackupQuotaExceededException(message: String) : IOException(message)
+class InsufficientSpaceException(message: String) : IOException(message)
 
 class BackupRepository(
     private val context: Context,
@@ -369,18 +377,30 @@ class BackupRepository(
             }
 
             val settings = settingsRepository.currentSettings()
-            val timestampSeconds = System.currentTimeMillis() / 1000L
+            val nowMillis = System.currentTimeMillis()
+            val timestampSeconds = nowMillis / 1000L
             val resolvedSystem = BackupPathSpec.sanitizeSystem(extraSystem)
             val resolvedLabel = extraAppName?.takeIf { it.isNotBlank() }
                 ?: resolveInstalledAppLabel(callingPackage)
             val inferredExtension = extraExtension?.takeIf { it.isNotBlank() }
                 ?: inferExtensionFromUri(sourceUri)
+            val uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(4)
             val generatedFileName = BackupPathSpec.buildFileName(
-                timestampSeconds = timestampSeconds,
+                timestampSeconds = nowMillis,
                 appName = resolvedLabel,
                 fallbackPackage = safePackage,
                 extension = inferredExtension,
+                deviceShortId = settings.deviceShortId,
+                uniqueSuffix = uniqueSuffix,
             )
+
+            // Contrôle d'espace libre minimal avant staging
+            val minFreeBytes = 16L * 1024L * 1024L
+            if (pendingUploadsDir.usableSpace in 1L until minFreeBytes) {
+                throw InsufficientSpaceException(
+                    "Espace libre insuffisant sur l'appareil (moins de 16 Mio disponibles).",
+                )
+            }
 
             val localFile = File(pendingUploadsDir, "${safePackage}_$generatedFileName")
             val (copiedBytes, computedSha256) = try {
@@ -403,70 +423,163 @@ class BackupRepository(
                 )
             }
 
+            // Déduplication par hash SHA-256 (même app, même appareil, même destination)
+            val destMode = settings.storageMode
+            val destFingerprint = settings.destinationFingerprint(destMode)
+            val existingDuplicate = backupDao.findSyncedDuplicate(
+                packageName = safePackage,
+                systemName = resolvedSystem,
+                vaultUser = settings.vaultUser,
+                deviceId = settings.deviceId,
+                destinationFingerprint = destFingerprint,
+                sha256 = computedSha256,
+            )
+            if (existingDuplicate != null) {
+                localFile.delete()
+                return@runCatching existingDuplicate
+            }
+
+            val effectiveFileName: String
+            val effectiveFileSizeBytes: Long
+            if (settings.backupEncryptionEnabled) {
+                if (!settings.isBackupEncryptionReady) {
+                    localFile.delete()
+                    throw BackupEncryptionLockedException(
+                        "Chiffrement activé mais verrouillé : déverrouillez votre clé dans les réglages avant de sauvegarder.",
+                    )
+                }
+                val requiredEncSpace = maxOf(minFreeBytes, copiedBytes * 2L)
+                if (pendingUploadsDir.usableSpace in 1L until requiredEncSpace) {
+                    localFile.delete()
+                    throw InsufficientSpaceException(
+                        "Espace libre insuffisant pour chiffrer cette sauvegarde (${requiredEncSpace / (1024 * 1024)} Mio requis).",
+                    )
+                }
+                val encryptedTemp = File(pendingUploadsDir, "${safePackage}_$generatedFileName.enc.tmp")
+                try {
+                    effectiveFileSizeBytes = BackupCipher.encryptFile(
+                        sourceFile = localFile,
+                        destinationFile = encryptedTemp,
+                        masterKeyBase64 = settings.backupEncryptionMasterKeyCachedBase64,
+                    )
+                    effectiveFileName = if (BackupCipher.isEncryptedFileName(generatedFileName)) {
+                        generatedFileName
+                    } else {
+                        generatedFileName + BackupCipher.ENCRYPTED_FILE_EXTENSION
+                    }
+                    val finalEncryptedFile = File(pendingUploadsDir, "${safePackage}_$effectiveFileName")
+                    localFile.delete()
+                    if (finalEncryptedFile.exists()) finalEncryptedFile.delete()
+                    if (!encryptedTemp.renameTo(finalEncryptedFile)) {
+                        encryptedTemp.copyTo(finalEncryptedFile, overwrite = true)
+                        encryptedTemp.delete()
+                    }
+                } catch (e: Exception) {
+                    encryptedTemp.delete()
+                    localFile.delete()
+                    throw e
+                }
+            } else {
+                effectiveFileName = generatedFileName
+                effectiveFileSizeBytes = copiedBytes
+            }
+            val stagedFile = File(pendingUploadsDir, "${safePackage}_$effectiveFileName")
+            val storedSha256 = if (settings.backupEncryptionEnabled) {
+                IpcSecurity.sha256File(stagedFile)
+            } else {
+                computedSha256
+            }
+
+            // Contrôle de quota par application
+            val policy = policyDao.getByPackage(safePackage)
+            val quotaBytes = policy?.maxQuotaBytes ?: 0L
+            if (quotaBytes > 0L) {
+                val usedBytes = backupDao.getUsedBytesForPackage(safePackage)
+                if (usedBytes + effectiveFileSizeBytes > quotaBytes) {
+                    stagedFile.delete()
+                    throw BackupQuotaExceededException(
+                        "Quota dépassé pour $resolvedLabel (${(usedBytes + effectiveFileSizeBytes) / (1024 * 1024)} / ${quotaBytes / (1024 * 1024)} Mio).",
+                    )
+                }
+            }
+
             val remotePath = BackupPathSpec.buildRemoteFilePath(
                 vaultUser = settings.vaultUser,
                 system = resolvedSystem,
                 packageId = safePackage,
-                fileName = generatedFileName,
+                fileName = effectiveFileName,
                 rootFolder = settings.effectiveBackupFolder,
             )
 
             val record = BackupRecord(
                 direction = TransferDirection.UPLOAD,
                 status = TransferStatus.PENDING,
-                fileName = generatedFileName,
+                fileName = effectiveFileName,
                 callingPackage = safePackage,
                 appName = resolvedLabel,
                 systemName = resolvedSystem,
                 vaultUser = settings.vaultUser,
                 remotePath = remotePath,
-                localPath = localFile.absolutePath,
-                fileSizeBytes = copiedBytes,
+                localPath = stagedFile.absolutePath,
+                fileSizeBytes = effectiveFileSizeBytes,
                 timestampSeconds = timestampSeconds,
                 sha256 = computedSha256,
+                deviceId = settings.deviceId,
+                deviceName = settings.effectiveDeviceName,
+                destinationMode = destMode.name,
+                destinationFingerprint = destFingerprint,
+                storedSha256 = storedSha256,
+                isEncrypted = settings.backupEncryptionEnabled,
             )
             val insertedId = backupDao.insert(record)
-            when (settings.storageMode) {
+            when (destMode) {
                 StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
                     val saveResult = localVaultStorage.saveBackup(
                         settings = settings,
                         vaultUser = settings.vaultUser,
                         systemName = resolvedSystem,
                         packageId = safePackage,
-                        fileName = generatedFileName,
-                        sourceFile = localFile,
+                        fileName = effectiveFileName,
+                        sourceFile = stagedFile,
                     )
                     if (saveResult.isSuccess) {
-                        runCatching {
-                            localVaultStorage.saveSidecarSha256(
-                                settings = settings,
-                                vaultUser = settings.vaultUser,
-                                systemName = resolvedSystem,
-                                packageId = safePackage,
-                                backupFileName = generatedFileName,
-                                sha256Hex = computedSha256,
+                        val verifyResult = publishAndVerifyUploadedBackup(
+                            settings = settings,
+                            record = record.copy(id = insertedId),
+                            stagedFile = stagedFile,
+                        )
+                        if (verifyResult.isSuccess) {
+                            stagedFile.delete()
+                            backupDao.updateTransferState(
+                                id = insertedId,
+                                status = TransferStatus.SYNCED,
+                                errorMessage = null,
+                                localPath = null,
                             )
+                            enforceRetentionPolicy(
+                                packageId = safePackage,
+                                systemName = resolvedSystem,
+                                vaultUser = settings.vaultUser,
+                            )
+                            record.copy(id = insertedId, status = TransferStatus.SYNCED, localPath = null)
+                        } else {
+                            val err = verifyResult.exceptionOrNull()?.message
+                                ?: "Vérification d'intégrité post-sauvegarde échouée."
+                            backupDao.updateTransferState(
+                                id = insertedId,
+                                status = TransferStatus.ERROR,
+                                errorMessage = err,
+                                localPath = stagedFile.absolutePath,
+                            )
+                            record.copy(id = insertedId, status = TransferStatus.ERROR, errorMessage = err)
                         }
-                        localFile.delete()
-                        backupDao.updateTransferState(
-                            id = insertedId,
-                            status = TransferStatus.SYNCED,
-                            errorMessage = null,
-                            localPath = null,
-                        )
-                        enforceRetentionPolicy(
-                            packageId = safePackage,
-                            systemName = resolvedSystem,
-                            vaultUser = settings.vaultUser,
-                        )
-                        record.copy(id = insertedId, status = TransferStatus.SYNCED, localPath = null)
                     } else {
                         val err = saveResult.exceptionOrNull()?.message ?: "Échec d'écriture sur le stockage local."
                         backupDao.updateTransferState(
                             id = insertedId,
                             status = TransferStatus.ERROR,
                             errorMessage = err,
-                            localPath = localFile.absolutePath,
+                            localPath = stagedFile.absolutePath,
                         )
                         record.copy(id = insertedId, status = TransferStatus.ERROR, errorMessage = err)
                     }
@@ -489,7 +602,26 @@ class BackupRepository(
         val record = backupDao.getById(recordId) ?: return
         if (record.direction != TransferDirection.UPLOAD) return
         val settings = settingsRepository.currentSettings()
-        when (settings.storageMode) {
+        val targetMode = record.destinationMode.takeIf { it.isNotBlank() }?.let { modeName ->
+            runCatching { StorageMode.valueOf(modeName) }.getOrNull()
+        } ?: settings.storageMode
+        if (record.destinationFingerprint.isNotBlank() &&
+            record.destinationFingerprint != settings.destinationFingerprint(targetMode)
+        ) {
+            backupDao.updateTransferState(
+                id = recordId,
+                status = TransferStatus.ERROR,
+                errorMessage = "La destination configurée a changé depuis le dépôt ($targetMode). Reconfigurez le serveur d'origine ou redéposez la sauvegarde.",
+                localPath = record.localPath,
+            )
+            return
+        }
+        val effectiveSettings = if (settings.storageMode == targetMode) {
+            settings
+        } else {
+            settings.copy(storageMode = targetMode)
+        }
+        when (targetMode) {
             StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
                 val localFile = record.localPath?.let { File(it) }
                 if (localFile == null || !localFile.exists()) {
@@ -508,7 +640,7 @@ class BackupRepository(
                     localPath = record.localPath,
                 )
                 val saveResult = localVaultStorage.saveBackup(
-                    settings = settings,
+                    settings = effectiveSettings,
                     vaultUser = record.vaultUser,
                     systemName = record.systemName,
                     packageId = record.callingPackage,
@@ -516,14 +648,29 @@ class BackupRepository(
                     sourceFile = localFile,
                 )
                 if (saveResult.isSuccess) {
-                    saveSidecarSha256BestEffort(settings, record)
-                    localFile.delete()
-                    backupDao.updateTransferState(
-                        id = recordId,
-                        status = TransferStatus.SYNCED,
-                        errorMessage = null,
-                        localPath = null,
-                    )
+                    val verifyResult = publishAndVerifyUploadedBackup(effectiveSettings, record, localFile)
+                    if (verifyResult.isSuccess) {
+                        localFile.delete()
+                        backupDao.updateTransferState(
+                            id = recordId,
+                            status = TransferStatus.SYNCED,
+                            errorMessage = null,
+                            localPath = null,
+                        )
+                        enforceRetentionPolicy(
+                            packageId = record.callingPackage,
+                            systemName = record.systemName,
+                            vaultUser = record.vaultUser,
+                        )
+                    } else {
+                        backupDao.updateTransferState(
+                            id = recordId,
+                            status = TransferStatus.ERROR,
+                            errorMessage = verifyResult.exceptionOrNull()?.message
+                                ?: "Vérification d'intégrité post-sauvegarde échouée.",
+                            localPath = record.localPath,
+                        )
+                    }
                 } else {
                     backupDao.updateTransferState(
                         id = recordId,
@@ -605,7 +752,7 @@ class BackupRepository(
                 s3StorageClient.listObjects(settings, remoteDir, delimiter = "/").map { res ->
                     res.files
                         .filter { BackupPathSpec.isSafeFileName(it.name) && !BackupPathSpec.isSidecarFile(it.name) }
-                        .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
+                        .sortedByDescending { BackupPathSpec.extractTimestampMillis(it.name) }
                 }
             }
             StorageMode.SMB -> {
@@ -619,7 +766,7 @@ class BackupRepository(
                                 BackupPathSpec.isSafeFileName(it.name) &&
                                 !BackupPathSpec.isSidecarFile(it.name)
                         }
-                        .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
+                        .sortedByDescending { BackupPathSpec.extractTimestampMillis(it.name) }
                 }
             }
             StorageMode.NFS -> {
@@ -633,7 +780,7 @@ class BackupRepository(
                                 BackupPathSpec.isSafeFileName(it.name) &&
                                 !BackupPathSpec.isSidecarFile(it.name)
                         }
-                        .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
+                        .sortedByDescending { BackupPathSpec.extractTimestampMillis(it.name) }
                 }
             }
             StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD -> {
@@ -648,10 +795,144 @@ class BackupRepository(
                                 !BackupPathSpec.isSidecarFile(it.name)
                         }
                         .sortedByDescending {
-                            BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L
+                            BackupPathSpec.extractTimestampMillis(it.name)
                         }
                 }
             }
+        }
+    }
+
+    /**
+     * Publie le manifeste JSON distant (`<fichier>.manifest.json`) et l'empreinte `.sha256`
+     * de manière atomique, puis vérifie la présence, la taille et la relecture du manifeste
+     * avant d'autoriser le passage à `SYNCED` et l'exécution de la rétention.
+     */
+    suspend fun publishAndVerifyUploadedBackup(
+        settings: VaultSettings,
+        record: BackupRecord,
+        stagedFile: File,
+    ): Result<BackupManifest> = withContext(Dispatchers.IO) {
+        runCatching {
+            val storedSize = stagedFile.length()
+            val storedSha256 = IpcSecurity.sha256File(stagedFile)
+            val isEncrypted = BackupCipher.isEncryptedFile(stagedFile)
+            val plaintextSha256 = BackupPathSpec.normalizeSha256Hex(record.sha256)
+                ?: if (!isEncrypted) storedSha256 else throw BackupIntegrityException(
+                    "Empreinte SHA-256 en clair manquante pour la sauvegarde chiffrée.",
+                )
+
+            val manifest = BackupManifest(
+                fileName = record.fileName,
+                packageId = record.callingPackage,
+                systemName = record.systemName,
+                vaultUser = record.vaultUser,
+                deviceId = record.deviceId.ifBlank { settings.deviceId },
+                deviceName = record.deviceName.ifBlank { settings.effectiveDeviceName },
+                timestampMillis = BackupPathSpec.extractTimestampMillis(record.fileName).takeIf { it > 0L }
+                    ?: (record.timestampSeconds * 1000L),
+                timestampSeconds = record.timestampSeconds,
+                storedSizeBytes = storedSize,
+                storedSha256 = storedSha256,
+                plaintextSha256 = plaintextSha256,
+                encrypted = isEncrypted,
+                encryptionFormatVersion = if (isEncrypted) BackupCipher.HEADER_VERSION.toInt() else 0,
+            )
+            val manifestJson = manifest.toJson()
+            val manifestRemotePath = BackupPathSpec.manifestFileName(record.remotePath)
+            val sidecarRemotePath = BackupPathSpec.sidecarSha256Name(record.remotePath)
+
+            // 1. Vérifier que le fichier stocké existe et possède la bonne taille (et SHA-256 réel en local/SAF)
+            when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
+                    val (actualSize, actualSha) = localVaultStorage.computeStoredFileStats(
+                        settings = settings,
+                        vaultUser = record.vaultUser,
+                        systemName = record.systemName,
+                        packageId = record.callingPackage,
+                        fileName = record.fileName,
+                    ).getOrThrow()
+                    manifest.verifyStored(actualSize, actualSha)
+                }
+                StorageMode.S3_COMPATIBLE -> {
+                    val remoteSize = s3StorageClient.headObjectSize(settings, record.remotePath).getOrThrow()
+                    if (remoteSize >= 0L && remoteSize != storedSize) {
+                        throw BackupIntegrityException(
+                            "Taille S3 vérifiée incohérente (attendu $storedSize, reçu $remoteSize).",
+                        )
+                    }
+                }
+                StorageMode.SMB -> {
+                    val remoteSize = smbStorageClient.getFileSize(settings, record.remotePath).getOrThrow()
+                    if (remoteSize != storedSize) {
+                        throw BackupIntegrityException(
+                            "Taille SMB vérifiée incohérente (attendu $storedSize, reçu $remoteSize).",
+                        )
+                    }
+                }
+                StorageMode.NFS -> {
+                    val remoteSize = nfsStorageClient.getFileSize(settings, record.remotePath).getOrThrow()
+                    if (remoteSize != storedSize) {
+                        throw BackupIntegrityException(
+                            "Taille NFS vérifiée incohérente (attendu $storedSize, reçu $remoteSize).",
+                        )
+                    }
+                }
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD -> {
+                    val remoteSize = webDavClient.headFileSize(settings, record.remotePath).getOrThrow()
+                    if (remoteSize >= 0L && remoteSize != storedSize) {
+                        throw BackupIntegrityException(
+                            "Taille distante incohérente (attendu $storedSize, reçu $remoteSize).",
+                        )
+                    }
+                }
+            }
+
+            // 2. Écrire le manifeste JSON atomiquement (et le .sha256 compagnon pour compatibilité IPC v3)
+            when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
+                    localVaultStorage.saveManifestJson(
+                        settings = settings,
+                        vaultUser = record.vaultUser,
+                        systemName = record.systemName,
+                        packageId = record.callingPackage,
+                        backupFileName = record.fileName,
+                        manifestJson = manifestJson,
+                    ).getOrThrow()
+                    localVaultStorage.saveSidecarSha256(
+                        settings = settings,
+                        vaultUser = record.vaultUser,
+                        systemName = record.systemName,
+                        packageId = record.callingPackage,
+                        backupFileName = record.fileName,
+                        sha256Hex = plaintextSha256,
+                    ).getOrThrow()
+                }
+                StorageMode.S3_COMPATIBLE -> {
+                    s3StorageClient.uploadSmallText(settings, manifestRemotePath, manifestJson).getOrThrow()
+                    runCatching { s3StorageClient.uploadSmallText(settings, sidecarRemotePath, plaintextSha256) }
+                }
+                StorageMode.SMB -> {
+                    smbStorageClient.uploadSmallText(settings, manifestRemotePath, manifestJson).getOrThrow()
+                    runCatching { smbStorageClient.uploadSmallText(settings, sidecarRemotePath, plaintextSha256) }
+                }
+                StorageMode.NFS -> {
+                    nfsStorageClient.uploadSmallText(settings, manifestRemotePath, manifestJson).getOrThrow()
+                    runCatching { nfsStorageClient.uploadSmallText(settings, sidecarRemotePath, plaintextSha256) }
+                }
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD -> {
+                    webDavClient.uploadSmallText(settings, manifestRemotePath, manifestJson).getOrThrow()
+                    runCatching { webDavClient.uploadSmallText(settings, sidecarRemotePath, plaintextSha256) }
+                }
+            }
+
+            // 3. Relire le manifeste distant et confirmer la concordance
+            val readBackRaw = readRemoteManifestRaw(settings, record.vaultUser, record.systemName, record.callingPackage, record.fileName)
+                ?: throw BackupIntegrityException("Impossible de relire le manifeste distant après envoi.")
+            val readBackManifest = BackupManifest.fromJson(readBackRaw).getOrThrow()
+            readBackManifest.verifyStored(storedSize, storedSha256)
+            readBackManifest.verifyPlaintext(plaintextSha256)
+
+            readBackManifest
         }
     }
 
@@ -678,6 +959,40 @@ class BackupRepository(
                     webDavClient.uploadSmallText(settings, sidecarRemotePath, normalizedSha)
             }
         }
+    }
+
+    private suspend fun readRemoteManifestRaw(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        backupFileName: String,
+    ): String? {
+        val manifestRemotePath = BackupPathSpec.manifestFileName(
+            BackupPathSpec.buildRemoteFilePath(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                fileName = backupFileName,
+                rootFolder = settings.effectiveBackupFolder,
+            ),
+        )
+        return runCatching {
+            when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.readManifestJson(
+                    settings = settings,
+                    vaultUser = vaultUser,
+                    systemName = systemName,
+                    packageId = packageId,
+                    backupFileName = backupFileName,
+                ).getOrNull()
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.downloadSmallText(settings, manifestRemotePath, maxBytes = 8192).getOrNull()
+                StorageMode.SMB -> smbStorageClient.downloadSmallText(settings, manifestRemotePath, maxBytes = 8192).getOrNull()
+                StorageMode.NFS -> nfsStorageClient.downloadSmallText(settings, manifestRemotePath, maxBytes = 8192).getOrNull()
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.downloadSmallText(settings, manifestRemotePath, maxBytes = 8192).getOrNull()
+            }
+        }.getOrNull()
     }
 
     /**
@@ -841,8 +1156,114 @@ class BackupRepository(
                 webDavClient.downloadFile(settings, remotePath, destinationFile)
         }
         return@withContext if (downloadResult.isSuccess) {
-            val size = downloadResult.getOrDefault(destinationFile.length())
-            val sha256 = IpcSecurity.sha256File(destinationFile)
+            val remoteManifest = readRemoteManifestRaw(
+                settings = settings,
+                vaultUser = settings.vaultUser,
+                systemName = safeSystem,
+                packageId = safePackage,
+                backupFileName = chosen.name,
+            )?.let { BackupManifest.fromJson(it).getOrNull() }
+
+            val legacySidecarSha = if (remoteManifest == null) {
+                readSidecarSha256BestEffort(
+                    settings = settings,
+                    safeSystem = safeSystem,
+                    safePackage = safePackage,
+                    fileName = chosen.name,
+                )
+            } else {
+                null
+            }
+
+            // Vérification d'intégrité du fichier téléchargé (chiffré ou non) via le manifeste distant
+            if (remoteManifest != null) {
+                val downloadedSize = destinationFile.length()
+                val downloadedSha = IpcSecurity.sha256File(destinationFile)
+                val storedVerify = runCatching {
+                    remoteManifest.verifyStored(downloadedSize, downloadedSha)
+                }
+                if (storedVerify.isFailure) {
+                    destinationFile.delete()
+                    val integrityErr = BackupIntegrityException(
+                        storedVerify.exceptionOrNull()?.message
+                            ?: "Vérification d'intégrité avant restauration échouée.",
+                    )
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = integrityErr.message,
+                        localPath = null,
+                    )
+                    return@withContext Result.failure(integrityErr)
+                }
+            }
+
+            val finalFile: File
+            val finalSize: Long
+            if (BackupCipher.isEncryptedFile(destinationFile)) {
+                val masterKey = settings.backupEncryptionMasterKeyCachedBase64
+                if (masterKey.isBlank()) {
+                    destinationFile.delete()
+                    val lockedErr = BackupEncryptionLockedException()
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = lockedErr.message,
+                        localPath = null,
+                    )
+                    return@withContext Result.failure(lockedErr)
+                }
+                val plainName = chosen.name.removeSuffix(BackupCipher.ENCRYPTED_FILE_EXTENSION)
+                    .ifBlank { chosen.name }
+                val decryptedFile = File(packageRestoredDir, plainName)
+                val decryptResult = runCatching {
+                    BackupCipher.decryptFile(
+                        sourceFile = destinationFile,
+                        destinationFile = decryptedFile,
+                        masterKeyBase64 = masterKey,
+                    )
+                }
+                destinationFile.delete()
+                if (decryptResult.isFailure) {
+                    val decErr = decryptResult.exceptionOrNull()!!
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = decErr.message,
+                        localPath = null,
+                    )
+                    return@withContext Result.failure(decErr)
+                }
+                finalFile = decryptedFile
+                finalSize = decryptResult.getOrThrow()
+            } else {
+                finalFile = destinationFile
+                finalSize = downloadResult.getOrDefault(destinationFile.length())
+            }
+            val sha256 = IpcSecurity.sha256File(finalFile)
+
+            // Vérification d'intégrité du contenu en clair (manifeste distant ou .sha256 hérité)
+            val plaintextCheck = runCatching {
+                if (remoteManifest != null) {
+                    remoteManifest.verifyPlaintext(sha256)
+                } else if (legacySidecarSha != null && !IpcSecurity.constantTimeEquals(legacySidecarSha, sha256)) {
+                    throw BackupIntegrityException(
+                        "Vérification SHA-256 échouée avant restauration (empreinte .sha256 différente).",
+                    )
+                }
+            }
+            if (plaintextCheck.isFailure) {
+                finalFile.delete()
+                val err = plaintextCheck.exceptionOrNull()!!
+                backupDao.updateTransferState(
+                    id = recordId,
+                    status = TransferStatus.ERROR,
+                    errorMessage = err.message,
+                    localPath = null,
+                )
+                return@withContext Result.failure(err)
+            }
+
             backupDao.insert(
                 BackupRecord(
                     id = recordId,
@@ -854,17 +1275,17 @@ class BackupRepository(
                     systemName = safeSystem,
                     vaultUser = settings.vaultUser,
                     remotePath = remotePath,
-                    localPath = destinationFile.absolutePath,
-                    fileSizeBytes = size,
+                    localPath = finalFile.absolutePath,
+                    fileSizeBytes = finalSize,
                     timestampSeconds = timestampSeconds,
                     sha256 = sha256,
                 ),
             )
             Result.success(
                 FetchedBackup(
-                    file = destinationFile,
+                    file = finalFile,
                     sha256 = sha256,
-                    sizeBytes = size,
+                    sizeBytes = finalSize,
                     timestampSeconds = timestampSeconds,
                 ),
             )
@@ -1049,6 +1470,7 @@ class BackupRepository(
             rootFolder = settings.effectiveBackupFolder,
         )
         val sidecarPath = BackupPathSpec.sidecarSha256Name(remotePath)
+        val manifestPath = BackupPathSpec.manifestFileName(remotePath)
         val result = when (settings.storageMode) {
             StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.deleteBackup(
                 settings = settings,
@@ -1065,6 +1487,7 @@ class BackupRepository(
         }
         if (result.isSuccess && settings.storageMode != StorageMode.LOCAL && settings.storageMode != StorageMode.SAF_FOLDER) {
             deleteSidecarBestEffort(settings, sidecarPath)
+            deleteSidecarBestEffort(settings, manifestPath)
         }
         return result
     }
@@ -1087,29 +1510,58 @@ class BackupRepository(
         systemName: String,
         fileName: String,
         outputStream: OutputStream,
-    ): Result<Long> {
-        val settings = settingsRepository.currentSettings()
-        val remotePath = BackupPathSpec.buildRemoteFilePath(
-            vaultUser = settings.vaultUser,
-            system = systemName,
-            packageId = packageId,
-            fileName = fileName,
-            rootFolder = settings.effectiveBackupFolder,
-        )
-        return when (settings.storageMode) {
-            StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.exportBackupToStream(
-                settings = settings,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val settings = settingsRepository.currentSettings()
+            val remotePath = BackupPathSpec.buildRemoteFilePath(
                 vaultUser = settings.vaultUser,
-                systemName = systemName,
+                system = systemName,
                 packageId = packageId,
                 fileName = fileName,
-                outputStream = outputStream,
+                rootFolder = settings.effectiveBackupFolder,
             )
-            StorageMode.S3_COMPATIBLE -> s3StorageClient.downloadToOutputStream(settings, remotePath, outputStream)
-            StorageMode.SMB -> smbStorageClient.downloadToOutputStream(settings, remotePath, outputStream)
-            StorageMode.NFS -> nfsStorageClient.downloadToOutputStream(settings, remotePath, outputStream)
-            StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
-                webDavClient.downloadToOutputStream(settings, remotePath, outputStream)
+            val tempDownload = File(restoredCacheDir, "export_${System.nanoTime()}_${fileName.replace('/', '_')}")
+            try {
+                val dl = when (settings.storageMode) {
+                    StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.readBackupToFile(
+                        settings = settings,
+                        vaultUser = settings.vaultUser,
+                        systemName = systemName,
+                        packageId = packageId,
+                        fileName = fileName,
+                        destinationFile = tempDownload,
+                    )
+                    StorageMode.S3_COMPATIBLE -> s3StorageClient.downloadFile(settings, remotePath, tempDownload)
+                    StorageMode.SMB -> smbStorageClient.downloadFile(settings, remotePath, tempDownload)
+                    StorageMode.NFS -> nfsStorageClient.downloadFile(settings, remotePath, tempDownload)
+                    StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                        webDavClient.downloadFile(settings, remotePath, tempDownload)
+                }
+                dl.getOrThrow()
+                if (BackupCipher.isEncryptedFile(tempDownload)) {
+                    val masterKey = settings.backupEncryptionMasterKeyCachedBase64
+                    if (masterKey.isBlank()) throw BackupEncryptionLockedException()
+                    val tempPlain = File(restoredCacheDir, "export_plain_${System.nanoTime()}")
+                    try {
+                        val plainSize = BackupCipher.decryptFile(tempDownload, tempPlain, masterKey)
+                        tempPlain.inputStream().use { src ->
+                            src.copyTo(outputStream, bufferSize = 64 * 1024)
+                            outputStream.flush()
+                        }
+                        plainSize
+                    } finally {
+                        tempPlain.delete()
+                    }
+                } else {
+                    tempDownload.inputStream().use { src ->
+                        val copied = src.copyTo(outputStream, bufferSize = 64 * 1024)
+                        outputStream.flush()
+                        copied
+                    }
+                }
+            } finally {
+                tempDownload.delete()
+            }
         }
     }
 
@@ -1132,7 +1584,8 @@ class BackupRepository(
                 if (file.isFile && file.lastModified() < cutoff) file.delete()
             }
 
-            val shareFile = File(exportDir, fileName)
+            val settings = settingsRepository.currentSettings()
+            var shareFile = File(exportDir, fileName)
             val cachedLocal = localPathOverride?.let { File(it) }?.takeIf { it.exists() && it.isFile }
             if (cachedLocal != null) {
                 cachedLocal.inputStream().use { src ->
@@ -1142,7 +1595,6 @@ class BackupRepository(
                     }
                 }
             } else {
-                val settings = settingsRepository.currentSettings()
                 val remotePath = remotePathOverride?.takeIf { it.isNotBlank() }
                     ?: BackupPathSpec.buildRemoteFilePath(
                         vaultUser = settings.vaultUser,
@@ -1171,6 +1623,19 @@ class BackupRepository(
                 downloadResult.getOrThrow()
             }
 
+            if (BackupCipher.isEncryptedFile(shareFile)) {
+                val masterKey = settings.backupEncryptionMasterKeyCachedBase64
+                if (masterKey.isBlank()) {
+                    shareFile.delete()
+                    throw BackupEncryptionLockedException()
+                }
+                val plainName = fileName.removeSuffix(BackupCipher.ENCRYPTED_FILE_EXTENSION).ifBlank { fileName }
+                val decryptedShare = File(exportDir, plainName)
+                BackupCipher.decryptFile(shareFile, decryptedShare, masterKey)
+                shareFile.delete()
+                shareFile = decryptedShare
+            }
+
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
@@ -1179,7 +1644,7 @@ class BackupRepository(
             Intent(Intent.ACTION_SEND).apply {
                 type = "application/octet-stream"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "Sauvegarde Clouded : $fileName")
+                putExtra(Intent.EXTRA_SUBJECT, "Sauvegarde Clouded : ${shareFile.name}")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
@@ -1282,6 +1747,7 @@ class BackupRepository(
         packageId: String,
         systemName: String = BackupPathSpec.DEFAULT_SYSTEM,
         vaultUser: String = settingsRepository.currentSettings().vaultUser,
+        deviceId: String = settingsRepository.currentSettings().deviceId,
     ): Int = withContext(Dispatchers.IO) {
         val settings = settingsRepository.currentSettings()
         val maxKeep = settings.maxBackupsPerApp
@@ -1291,11 +1757,28 @@ class BackupRepository(
         val safeSystem = BackupPathSpec.sanitizeSystem(systemName)
         if (safePackage.isBlank()) return@withContext 0
 
+        val ownerDeviceId = deviceId.trim().ifBlank { settings.deviceId }
+        val ownerShortId = BackupPathSpec.sanitizeDeviceShortId(ownerDeviceId)
+
         val filesResult = listRemoteFilesForPackage(safePackage, safeSystem)
         val files = filesResult.getOrNull() ?: return@withContext 0
-        if (files.size <= maxKeep) return@withContext 0
 
-        val toDelete = files.drop(maxKeep)
+        // Rétention strictement par appareil : ne supprime jamais les sauvegardes d'un autre appareil du même coffre.
+        val ownedFiles = files.filter { file ->
+            val nameDeviceShort = BackupPathSpec.extractDeviceShortId(file.name)
+            if (nameDeviceShort != null) {
+                nameDeviceShort == ownerShortId
+            } else {
+                val manifestRaw = readRemoteManifestRaw(settings, vaultUser, safeSystem, safePackage, file.name)
+                val manifestDeviceId = manifestRaw?.let {
+                    BackupManifest.fromJson(it).getOrNull()?.deviceId
+                }.orEmpty()
+                manifestDeviceId.isNotBlank() && manifestDeviceId == ownerDeviceId
+            }
+        }
+        if (ownedFiles.size <= maxKeep) return@withContext 0
+
+        val toDelete = ownedFiles.drop(maxKeep)
         var deletedCount = 0
         for (file in toDelete) {
             val remotePath = BackupPathSpec.buildRemoteFilePath(
@@ -1322,12 +1805,81 @@ class BackupRepository(
             if (result.isSuccess) {
                 if (settings.storageMode != StorageMode.LOCAL && settings.storageMode != StorageMode.SAF_FOLDER) {
                     deleteSidecarBestEffort(settings, BackupPathSpec.sidecarSha256Name(remotePath))
+                    deleteSidecarBestEffort(settings, BackupPathSpec.manifestFileName(remotePath))
                 }
                 deletedCount++
                 backupDao.deleteByPackageAndFileName(safePackage, file.name)
             }
         }
         deletedCount
+    }
+
+    /**
+     * Réconciliation au démarrage des transferts orphelins (PENDING / IN_PROGRESS)
+     * qui n'ont plus de job WorkManager actif.
+     */
+    suspend fun reconcileOrphanedTransfers(): Int = withContext(Dispatchers.IO) {
+        val activeRecords = backupDao.getActiveTransfers()
+        if (activeRecords.isEmpty()) return@withContext 0
+
+        val workManager = runCatching { WorkManager.getInstance(context) }.getOrNull()
+        val settings = settingsRepository.currentSettings()
+        var reconciled = 0
+
+        for (record in activeRecords) {
+            if (record.direction == TransferDirection.DOWNLOAD) {
+                backupDao.updateTransferState(
+                    id = record.id,
+                    status = TransferStatus.ERROR,
+                    errorMessage = "Téléchargement interrompu avant la fin.",
+                    localPath = record.localPath,
+                )
+                reconciled++
+                continue
+            }
+
+            val hasActiveWork = if (workManager != null) {
+                runCatching {
+                    workManager.getWorkInfosForUniqueWork("clouded_upload_work_${record.id}").get()
+                        .any { info ->
+                            info.state == WorkInfo.State.ENQUEUED ||
+                                info.state == WorkInfo.State.RUNNING ||
+                                info.state == WorkInfo.State.BLOCKED
+                        }
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (hasActiveWork) continue
+
+            val localFile = record.localPath?.let { File(it) }
+            if (localFile == null || !localFile.exists()) {
+                backupDao.updateTransferState(
+                    id = record.id,
+                    status = TransferStatus.ERROR,
+                    errorMessage = "Transfert interrompu : fichier temporaire introuvable.",
+                    localPath = record.localPath,
+                )
+                reconciled++
+            } else {
+                backupDao.updateTransferState(
+                    id = record.id,
+                    status = TransferStatus.PENDING,
+                    errorMessage = null,
+                    localPath = record.localPath,
+                )
+                val targetMode = record.destinationMode.takeIf { it.isNotBlank() }?.let { modeName ->
+                    runCatching { StorageMode.valueOf(modeName) }.getOrNull()
+                } ?: settings.storageMode
+                if (targetMode.isRemote) {
+                    UploadWorker.enqueue(context, record.id, settings.wifiOnly)
+                } else {
+                    retryUpload(record.id)
+                }
+                reconciled++
+            }
+        }
+        reconciled
     }
 
     suspend fun restoreFromJsonExport(export: CloudedJsonExport): Result<String> = withContext(Dispatchers.IO) {

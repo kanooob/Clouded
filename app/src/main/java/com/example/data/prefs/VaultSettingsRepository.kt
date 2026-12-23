@@ -2,6 +2,8 @@ package com.example.data.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import com.example.data.crypto.BackupCipher
 import com.example.data.local.BackupScheduleFrequency
 import com.example.domain.BackupPathSpec
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,6 +11,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.UUID
 
 enum class StorageMode(
     val shortLabel: String,
@@ -108,7 +112,51 @@ data class VaultSettings(
     val onboardingCompleted: Boolean = false,
     val defaultScheduleFrequency: BackupScheduleFrequency = BackupScheduleFrequency.DAILY,
     val maxBackupsPerApp: Int = 10,
+    val allowInsecureLocalHttp: Boolean = false,
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val backupEncryptionEnabled: Boolean = false,
+    val backupEncryptionSaltBase64: String = "",
+    val backupEncryptionKdfIterations: Int = BackupCipher.DEFAULT_KDF_ITERATIONS,
+    val backupEncryptionWrappedKeyBase64: String = "",
+    val backupEncryptionRecoveryWrappedKeyBase64: String = "",
+    val backupEncryptionKeyCheckBase64: String = "",
+    val backupEncryptionMasterKeyCachedBase64: String = "",
 ) {
+    val effectiveDeviceName: String
+        get() = deviceName.trim().ifBlank { defaultDeviceName() }
+
+    val deviceShortId: String
+        get() = BackupPathSpec.sanitizeDeviceShortId(deviceId).ifBlank { "dev00000" }
+
+    fun destinationFingerprint(mode: StorageMode = storageMode): String {
+        val raw = when (mode) {
+            StorageMode.LOCAL -> "LOCAL|$effectiveBackupFolder"
+            StorageMode.SAF_FOLDER -> "SAF_FOLDER|${localTreeUri.trim()}|$effectiveBackupFolder"
+            StorageMode.WEBDAV -> "WEBDAV|${webDavUrl.trim().trimEnd('/').lowercase()}|$effectiveBackupFolder"
+            StorageMode.NEXTCLOUD -> "NEXTCLOUD|${nextcloudUrl.trim().trimEnd('/').lowercase()}|${nextcloudUsername.trim()}|$effectiveBackupFolder"
+            StorageMode.OWNCLOUD -> "OWNCLOUD|${owncloudUrl.trim().trimEnd('/').lowercase()}|${owncloudUsername.trim()}|$effectiveBackupFolder"
+            StorageMode.SMB -> "SMB|${smbHost.trim().lowercase()}:$smbPort/${smbShare.trim().trim('/', '\\')}|$effectiveBackupFolder"
+            StorageMode.NFS -> "NFS|${nfsHost.trim().lowercase()}:${nfsExport.trim()}|$effectiveBackupFolder"
+            StorageMode.S3_COMPATIBLE -> "S3|${s3Endpoint.trim().trimEnd('/').lowercase()}|${s3Bucket.trim()}|${s3Prefix.trim().trim('/')}|$effectiveBackupFolder"
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(StandardCharsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+    val isBackupEncryptionConfigured: Boolean
+        get() = backupEncryptionSaltBase64.isNotBlank() &&
+            backupEncryptionWrappedKeyBase64.isNotBlank() &&
+            backupEncryptionKeyCheckBase64.isNotBlank()
+
+    val isBackupEncryptionReady: Boolean
+        get() = backupEncryptionEnabled && backupEncryptionMasterKeyCachedBase64.isNotBlank()
+
+    val isBackupEncryptionLocked: Boolean
+        get() = backupEncryptionEnabled &&
+            isBackupEncryptionConfigured &&
+            backupEncryptionMasterKeyCachedBase64.isBlank()
+
     val effectiveBackupFolder: String
         get() = BackupPathSpec.sanitizeBackupFolder(backupFolder)
 
@@ -179,6 +227,9 @@ data class VaultSettings(
         )
 
     companion object {
+        fun defaultDeviceName(): String =
+            Build.MODEL?.trim()?.takeIf { it.isNotBlank() } ?: "Android"
+
         fun isHttpUrl(url: String): Boolean {
             val trimmed = url.trim()
             return trimmed.isNotBlank() &&
@@ -220,10 +271,17 @@ class VaultSettingsRepository(context: Context) {
         Context.MODE_PRIVATE,
     )
 
+    private val _cryptoError = MutableStateFlow<String?>(null)
+    val cryptoError: StateFlow<String?> = _cryptoError.asStateFlow()
+
     private val _settings = MutableStateFlow(readFromPrefs())
     val settings: StateFlow<VaultSettings> = _settings.asStateFlow()
 
     fun currentSettings(): VaultSettings = _settings.value
+
+    fun clearCryptoError() {
+        _cryptoError.value = null
+    }
 
     fun updateSettings(newSettings: VaultSettings) {
         val sanitizedUser = BackupPathSpec.sanitizeUser(newSettings.vaultUser)
@@ -255,6 +313,10 @@ class VaultSettingsRepository(context: Context) {
         val encryptedSmbPass = KeystoreCrypto.encrypt(newSettings.smbPassword)
         val encryptedS3Access = KeystoreCrypto.encrypt(newSettings.s3AccessKey.trim())
         val encryptedS3Secret = KeystoreCrypto.encrypt(newSettings.s3SecretKey)
+        val encryptedMasterKey = KeystoreCrypto.encrypt(newSettings.backupEncryptionMasterKeyCachedBase64)
+
+        val normalizedDeviceId = newSettings.deviceId.trim().ifBlank { getOrCreateDeviceId() }
+        val normalizedDeviceName = newSettings.deviceName.trim().ifBlank { VaultSettings.defaultDeviceName() }
 
         prefs.edit()
             .putString(KEY_VAULT_USER, sanitizedUser)
@@ -292,7 +354,19 @@ class VaultSettingsRepository(context: Context) {
             .putBoolean(KEY_ONBOARDING_COMPLETED, newSettings.onboardingCompleted)
             .putString(KEY_DEFAULT_SCHEDULE_FREQUENCY, newSettings.defaultScheduleFrequency.name)
             .putInt(KEY_MAX_BACKUPS_PER_APP, clampedRetention)
+            .putBoolean(KEY_ALLOW_INSECURE_LOCAL_HTTP, newSettings.allowInsecureLocalHttp)
+            .putString(KEY_DEVICE_ID, normalizedDeviceId)
+            .putString(KEY_DEVICE_NAME, normalizedDeviceName)
+            .putBoolean(KEY_BACKUP_ENC_ENABLED, newSettings.backupEncryptionEnabled)
+            .putString(KEY_BACKUP_ENC_SALT, newSettings.backupEncryptionSaltBase64)
+            .putInt(KEY_BACKUP_ENC_ITERATIONS, newSettings.backupEncryptionKdfIterations)
+            .putString(KEY_BACKUP_ENC_WRAPPED_KEY, newSettings.backupEncryptionWrappedKeyBase64)
+            .putString(KEY_BACKUP_ENC_RECOVERY_WRAPPED_KEY, newSettings.backupEncryptionRecoveryWrappedKeyBase64)
+            .putString(KEY_BACKUP_ENC_KEY_CHECK, newSettings.backupEncryptionKeyCheckBase64)
+            .putString(KEY_BACKUP_ENC_MASTER_KEY_ENC, encryptedMasterKey)
             .apply()
+
+        _cryptoError.value = null
 
         _settings.value = newSettings.copy(
             vaultUser = sanitizedUser,
@@ -319,7 +393,17 @@ class VaultSettingsRepository(context: Context) {
             s3AccessKey = newSettings.s3AccessKey.trim(),
             s3Prefix = normalizedS3Prefix,
             maxBackupsPerApp = clampedRetention,
+            deviceId = normalizedDeviceId,
+            deviceName = normalizedDeviceName,
         )
+    }
+
+    private fun getOrCreateDeviceId(): String {
+        val existing = prefs.getString(KEY_DEVICE_ID, "").orEmpty().trim()
+        if (existing.isNotEmpty()) return existing
+        val generated = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
     }
 
     private fun normalizeNfsExport(raw: String): String {
@@ -370,28 +454,40 @@ class VaultSettingsRepository(context: Context) {
         val defaultFreq = runCatching { BackupScheduleFrequency.valueOf(freqName.orEmpty()) }
             .getOrDefault(BackupScheduleFrequency.DAILY)
 
+        val decryptFailures = mutableListOf<String>()
+        fun decryptSecret(key: String): String {
+            val stored = prefs.getString(key, "").orEmpty()
+            if (stored.isEmpty()) return ""
+            return try {
+                KeystoreCrypto.decrypt(stored)
+            } catch (e: KeystoreCryptoException) {
+                decryptFailures += key
+                ""
+            }
+        }
+
         val maxBackupsPerApp = prefs.getInt(KEY_MAX_BACKUPS_PER_APP, 10).coerceIn(0, 1000)
 
-        return VaultSettings(
+        val result = VaultSettings(
             vaultUser = BackupPathSpec.sanitizeUser(prefs.getString(KEY_VAULT_USER, BackupPathSpec.DEFAULT_USER)),
             backupFolder = BackupPathSpec.sanitizeBackupFolder(prefs.getString(KEY_BACKUP_FOLDER, BackupPathSpec.ROOT_FOLDER)),
             storageMode = storageMode,
             localTreeUri = localTreeUri,
             webDavUrl = webDavUrl,
-            username = KeystoreCrypto.decrypt(prefs.getString(KEY_WEBDAV_USERNAME, "").orEmpty()),
-            password = KeystoreCrypto.decrypt(prefs.getString(KEY_WEBDAV_PASSWORD, "").orEmpty()),
+            username = decryptSecret(KEY_WEBDAV_USERNAME),
+            password = decryptSecret(KEY_WEBDAV_PASSWORD),
             nextcloudUrl = nextcloudUrl,
-            nextcloudUsername = KeystoreCrypto.decrypt(prefs.getString(KEY_NEXTCLOUD_USERNAME, "").orEmpty()),
-            nextcloudPassword = KeystoreCrypto.decrypt(prefs.getString(KEY_NEXTCLOUD_PASSWORD, "").orEmpty()),
+            nextcloudUsername = decryptSecret(KEY_NEXTCLOUD_USERNAME),
+            nextcloudPassword = decryptSecret(KEY_NEXTCLOUD_PASSWORD),
             owncloudUrl = owncloudUrl,
-            owncloudUsername = KeystoreCrypto.decrypt(prefs.getString(KEY_OWNCLOUD_USERNAME, "").orEmpty()),
-            owncloudPassword = KeystoreCrypto.decrypt(prefs.getString(KEY_OWNCLOUD_PASSWORD, "").orEmpty()),
+            owncloudUsername = decryptSecret(KEY_OWNCLOUD_USERNAME),
+            owncloudPassword = decryptSecret(KEY_OWNCLOUD_PASSWORD),
             smbHost = smbHost,
             smbPort = prefs.getInt(KEY_SMB_PORT, 445).coerceIn(1, 65535),
             smbShare = prefs.getString(KEY_SMB_SHARE, "").orEmpty(),
             smbDomain = prefs.getString(KEY_SMB_DOMAIN, "").orEmpty(),
-            smbUsername = KeystoreCrypto.decrypt(prefs.getString(KEY_SMB_USERNAME, "").orEmpty()),
-            smbPassword = KeystoreCrypto.decrypt(prefs.getString(KEY_SMB_PASSWORD, "").orEmpty()),
+            smbUsername = decryptSecret(KEY_SMB_USERNAME),
+            smbPassword = decryptSecret(KEY_SMB_PASSWORD),
             nfsHost = nfsHost,
             nfsExport = prefs.getString(KEY_NFS_EXPORT, "").orEmpty(),
             nfsUid = prefs.getInt(KEY_NFS_UID, 1000).coerceAtLeast(0),
@@ -399,8 +495,8 @@ class VaultSettingsRepository(context: Context) {
             s3Endpoint = s3Endpoint,
             s3Bucket = prefs.getString(KEY_S3_BUCKET, "").orEmpty(),
             s3Region = prefs.getString(KEY_S3_REGION, "us-east-1").orEmpty().ifBlank { "us-east-1" },
-            s3AccessKey = KeystoreCrypto.decrypt(prefs.getString(KEY_S3_ACCESS_KEY, "").orEmpty()),
-            s3SecretKey = KeystoreCrypto.decrypt(prefs.getString(KEY_S3_SECRET_KEY, "").orEmpty()),
+            s3AccessKey = decryptSecret(KEY_S3_ACCESS_KEY),
+            s3SecretKey = decryptSecret(KEY_S3_SECRET_KEY),
             s3Prefix = prefs.getString(KEY_S3_PREFIX, "").orEmpty(),
             s3ForcePathStyle = prefs.getBoolean(KEY_S3_FORCE_PATH_STYLE, true),
             autoApproveNewApps = prefs.getBoolean(KEY_AUTO_APPROVE, false),
@@ -408,7 +504,22 @@ class VaultSettingsRepository(context: Context) {
             onboardingCompleted = onboardingCompleted,
             defaultScheduleFrequency = defaultFreq,
             maxBackupsPerApp = maxBackupsPerApp,
+            allowInsecureLocalHttp = prefs.getBoolean(KEY_ALLOW_INSECURE_LOCAL_HTTP, false),
+            deviceId = getOrCreateDeviceId(),
+            deviceName = prefs.getString(KEY_DEVICE_NAME, "").orEmpty().ifBlank { VaultSettings.defaultDeviceName() },
+            backupEncryptionEnabled = prefs.getBoolean(KEY_BACKUP_ENC_ENABLED, false),
+            backupEncryptionSaltBase64 = prefs.getString(KEY_BACKUP_ENC_SALT, "").orEmpty(),
+            backupEncryptionKdfIterations = prefs.getInt(KEY_BACKUP_ENC_ITERATIONS, BackupCipher.DEFAULT_KDF_ITERATIONS)
+                .coerceAtLeast(10_000),
+            backupEncryptionWrappedKeyBase64 = prefs.getString(KEY_BACKUP_ENC_WRAPPED_KEY, "").orEmpty(),
+            backupEncryptionRecoveryWrappedKeyBase64 = prefs.getString(KEY_BACKUP_ENC_RECOVERY_WRAPPED_KEY, "").orEmpty(),
+            backupEncryptionKeyCheckBase64 = prefs.getString(KEY_BACKUP_ENC_KEY_CHECK, "").orEmpty(),
+            backupEncryptionMasterKeyCachedBase64 = decryptSecret(KEY_BACKUP_ENC_MASTER_KEY_ENC),
         )
+        if (decryptFailures.isNotEmpty()) {
+            _cryptoError.value = "Certains identifiants enregistrés n'ont pas pu être déchiffrés par Android Keystore (${decryptFailures.size} champ(s)). Veuillez les ressaisir."
+        }
+        return result
     }
 
     companion object {
@@ -450,5 +561,15 @@ class VaultSettingsRepository(context: Context) {
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
         private const val KEY_DEFAULT_SCHEDULE_FREQUENCY = "default_schedule_frequency"
         private const val KEY_MAX_BACKUPS_PER_APP = "max_backups_per_app"
+        private const val KEY_ALLOW_INSECURE_LOCAL_HTTP = "allow_insecure_local_http"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_BACKUP_ENC_ENABLED = "backup_enc_enabled"
+        private const val KEY_BACKUP_ENC_SALT = "backup_enc_salt_b64"
+        private const val KEY_BACKUP_ENC_ITERATIONS = "backup_enc_kdf_iterations"
+        private const val KEY_BACKUP_ENC_WRAPPED_KEY = "backup_enc_wrapped_key_b64"
+        private const val KEY_BACKUP_ENC_RECOVERY_WRAPPED_KEY = "backup_enc_recovery_wrapped_key_b64"
+        private const val KEY_BACKUP_ENC_KEY_CHECK = "backup_enc_key_check_b64"
+        private const val KEY_BACKUP_ENC_MASTER_KEY_ENC = "backup_enc_master_key_enc"
     }
 }

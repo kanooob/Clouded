@@ -47,7 +47,28 @@ class UploadWorker(
             return Result.failure()
         }
 
-        val settings = settingsRepo.currentSettings()
+        val currentSettings = settingsRepo.currentSettings()
+        val targetMode = record.destinationMode.takeIf { it.isNotBlank() }?.let { modeName ->
+            runCatching { StorageMode.valueOf(modeName) }.getOrNull()
+        } ?: currentSettings.storageMode
+
+        if (record.destinationFingerprint.isNotBlank() &&
+            record.destinationFingerprint != currentSettings.destinationFingerprint(targetMode)
+        ) {
+            backupDao.updateTransferState(
+                id = recordId,
+                status = TransferStatus.ERROR,
+                errorMessage = "La destination configurée a changé depuis le dépôt ($targetMode). Reconfigurez le serveur d'origine ou redéposez la sauvegarde.",
+                localPath = localPath,
+            )
+            return Result.failure()
+        }
+
+        val settings = if (currentSettings.storageMode == targetMode) {
+            currentSettings
+        } else {
+            currentSettings.copy(storageMode = targetMode)
+        }
         val folderSegments = BackupPathSpec.extractParentFolderSegments(record.remotePath)
             .ifEmpty {
                 BackupPathSpec.buildRemoteFolderSegments(
@@ -58,7 +79,7 @@ class UploadWorker(
                 )
             }
 
-        when (settings.storageMode) {
+        when (targetMode) {
             StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
                 val localSave = app.container.localVaultStorage.saveBackup(
                     settings = settings,
@@ -111,7 +132,7 @@ class UploadWorker(
                     backupDao.updateTransferState(
                         id = recordId,
                         status = TransferStatus.ERROR,
-                        errorMessage = "Serveur ${settings.storageMode.shortLabel} non configuré.",
+                        errorMessage = "Serveur ${targetMode.shortLabel} non configuré.",
                         localPath = localPath,
                     )
                     return Result.failure()
@@ -120,9 +141,9 @@ class UploadWorker(
 
                 val mkcolResult = webDavClient.ensureDirectoryHierarchy(settings, folderSegments)
                 if (mkcolResult.isFailure) {
-                    val msg = mkcolResult.exceptionOrNull()?.message
-                        ?: "Erreur MKCOL ${settings.storageMode.shortLabel}"
-                    return handleTransferFailure(backupDao, recordId, localPath, msg)
+                    val err = mkcolResult.exceptionOrNull()
+                    val msg = err?.message ?: "Erreur MKCOL ${targetMode.shortLabel}"
+                    return handleTransferFailure(backupDao, recordId, localPath, err, msg)
                 }
 
                 val uploadResult = webDavClient.uploadFile(
@@ -137,7 +158,7 @@ class UploadWorker(
                     settings = settings,
                     localFile = localFile,
                     localPath = localPath,
-                    fallbackError = "Erreur lors de l'envoi ${settings.storageMode.shortLabel}",
+                    fallbackError = "Erreur lors de l'envoi ${targetMode.shortLabel}",
                 )
             }
 
@@ -221,23 +242,35 @@ class UploadWorker(
     ): Result {
         val app = applicationContext as CloudedApplication
         return if (result.isSuccess) {
-            app.container.backupRepository.saveSidecarSha256BestEffort(settings, record)
-            localFile.delete()
-            backupDao.updateTransferState(
-                id = record.id,
-                status = TransferStatus.SYNCED,
-                errorMessage = null,
-                localPath = null,
+            val verifyResult = app.container.backupRepository.publishAndVerifyUploadedBackup(
+                settings = settings,
+                record = record,
+                stagedFile = localFile,
             )
-            app.container.backupRepository.enforceRetentionPolicy(
-                packageId = record.callingPackage,
-                systemName = record.systemName,
-                vaultUser = record.vaultUser,
-            )
-            Result.success()
+            if (verifyResult.isSuccess) {
+                localFile.delete()
+                backupDao.updateTransferState(
+                    id = record.id,
+                    status = TransferStatus.SYNCED,
+                    errorMessage = null,
+                    localPath = null,
+                )
+                app.container.backupRepository.enforceRetentionPolicy(
+                    packageId = record.callingPackage,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    deviceId = record.deviceId.ifBlank { settings.deviceId },
+                )
+                Result.success()
+            } else {
+                val err = verifyResult.exceptionOrNull()
+                val msg = err?.message ?: "Vérification d'intégrité post-upload échouée."
+                handleTransferFailure(backupDao, record.id, localPath, err, msg)
+            }
         } else {
-            val msg = result.exceptionOrNull()?.message ?: fallbackError
-            handleTransferFailure(backupDao, record.id, localPath, msg)
+            val err = result.exceptionOrNull()
+            val msg = err?.message ?: fallbackError
+            handleTransferFailure(backupDao, record.id, localPath, err, msg)
         }
     }
 
@@ -245,21 +278,25 @@ class UploadWorker(
         backupDao: com.example.data.local.BackupDao,
         recordId: Long,
         localPath: String,
+        throwable: Throwable?,
         message: String,
     ): Result {
-        val shouldRetry = runAttemptCount < MAX_AUTO_RETRIES
+        val decision = TransferErrorClassifier.classify(
+            throwable = throwable,
+            message = message,
+            attemptCount = runAttemptCount,
+        )
         backupDao.updateTransferState(
             id = recordId,
-            status = if (shouldRetry) TransferStatus.PENDING else TransferStatus.ERROR,
+            status = if (decision.shouldRetry) TransferStatus.PENDING else TransferStatus.ERROR,
             errorMessage = message,
             localPath = localPath,
         )
-        return if (shouldRetry) Result.retry() else Result.failure()
+        return if (decision.shouldRetry) Result.retry() else Result.failure()
     }
 
     companion object {
         const val KEY_RECORD_ID = "record_id"
-        private const val MAX_AUTO_RETRIES = 2
 
         fun enqueue(context: Context, recordId: Long, wifiOnly: Boolean) {
             val networkType = if (wifiOnly) {
@@ -273,7 +310,7 @@ class UploadWorker(
 
             val request = OneTimeWorkRequestBuilder<UploadWorker>()
                 .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 60, TimeUnit.SECONDS)
                 .setInputData(workDataOf(KEY_RECORD_ID to recordId))
                 .addTag("clouded_upload_$recordId")
                 .build()

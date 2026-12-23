@@ -102,12 +102,16 @@ import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettingsRepository
+import com.example.data.remote.TransportSecurity
 import com.example.domain.BackupPathSpec
 import com.example.ipc.IpcSecurity
 import com.example.ui.components.AppIconBadge
+import com.example.ui.components.BackupEncryptionCard
 import com.example.ui.components.BackupFolderSelectorContent
 import com.example.ui.components.CloudDavConfigForm
+import com.example.ui.components.InsecureHttpWarningSection
 import com.example.ui.components.JsonExportSheet
+import com.example.ui.components.JsonImportConfirmDialog
 import com.example.ui.components.NfsConfigForm
 import com.example.ui.components.RemoteFolderPickerDialog
 import com.example.ui.components.S3ConfigForm
@@ -135,6 +139,13 @@ fun SettingsScreen(
     val savedConfirmation by viewModel.savedConfirmation.collectAsStateWithLifecycle()
     val appPolicies by viewModel.appPolicies.collectAsStateWithLifecycle()
     val allTransfers by viewModel.allTransfers.collectAsStateWithLifecycle()
+    val cryptoError by viewModel.cryptoError.collectAsStateWithLifecycle()
+    val encryptionBusy by viewModel.encryptionBusy.collectAsStateWithLifecycle()
+    val encryptionError by viewModel.encryptionError.collectAsStateWithLifecycle()
+    val pendingRecoveryKey by viewModel.pendingOneTimeRecoveryKey.collectAsStateWithLifecycle()
+    val pendingImportPreview by viewModel.pendingImportPreview.collectAsStateWithLifecycle()
+    val isImportingJson by viewModel.isImportingJson.collectAsStateWithLifecycle()
+    val pendingDestinationWarning by viewModel.pendingDestinationWarning.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -142,6 +153,14 @@ fun SettingsScreen(
     var showDeveloperGuide by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
     var showRemoteFolderPicker by remember { mutableStateOf(false) }
+
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.prepareImportFromUri(uri)
+        }
+    }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -199,6 +218,59 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                if (!cryptoError.isNullOrBlank()) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_keystore_error_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = "Erreur Keystore",
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                                Text(
+                                    text = cryptoError!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = viewModel::clearCryptoError,
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
+                                ) {
+                                    Text("OK")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    BackupEncryptionCard(
+                        settings = draft,
+                        isBusy = encryptionBusy,
+                        errorMessage = encryptionError,
+                        pendingOneTimeRecoveryKey = pendingRecoveryKey,
+                        onEnable = viewModel::enableBackupEncryption,
+                        onUnlock = viewModel::unlockBackupEncryption,
+                        onChangePassphrase = viewModel::changeBackupPassphrase,
+                        onDisable = viewModel::disableBackupEncryption,
+                        onAcknowledgeRecoveryKey = viewModel::acknowledgeOneTimeRecoveryKey,
+                        onClearError = viewModel::clearEncryptionError,
+                        onCopyFeedback = viewModel::showFeedback,
+                    )
+                }
+
                 item {
                     SectionCard(
                         icon = Icons.Rounded.Storage,
@@ -286,6 +358,33 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                        OutlinedTextField(
+                            value = draft.deviceName,
+                            onValueChange = viewModel::updateDeviceName,
+                            label = { Text("Nom de cet appareil") },
+                            supportingText = {
+                                Text("ID : ${draft.deviceShortId} · Même nom [utilisateur] sur plusieurs appareils = coffre partagé sans écrasement.")
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = { viewModel.applyDeviceName(draft.deviceName) },
+                            ),
+                            trailingIcon = {
+                                TextButton(
+                                    onClick = { viewModel.applyDeviceName(draft.deviceName) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_apply_device_name_button"),
+                                ) {
+                                    Text("OK")
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_device_name_input"),
+                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                         BackupFolderSelectorContent(
                             draft = draft,
@@ -464,6 +563,8 @@ fun SettingsScreen(
                                     onTestConnection = viewModel::testConnection,
                                     onSave = viewModel::saveSettings,
                                     tagPrefix = "settings_nextcloud",
+                                    allowInsecureLocalHttp = draft.allowInsecureLocalHttp,
+                                    onAllowInsecureLocalHttpChange = viewModel::updateAllowInsecureLocalHttp,
                                 )
                                 ConnectionStatusFeedback(testState = testState)
                             }
@@ -489,6 +590,8 @@ fun SettingsScreen(
                                     onTestConnection = viewModel::testConnection,
                                     onSave = viewModel::saveSettings,
                                     tagPrefix = "settings_owncloud",
+                                    allowInsecureLocalHttp = draft.allowInsecureLocalHttp,
+                                    onAllowInsecureLocalHttpChange = viewModel::updateAllowInsecureLocalHttp,
                                 )
                                 ConnectionStatusFeedback(testState = testState)
                             }
@@ -512,6 +615,7 @@ fun SettingsScreen(
                                     onPasswordChange = viewModel::updateSmbPassword,
                                     onTestConnection = viewModel::testConnection,
                                     onSave = viewModel::saveSettings,
+                                    onAllowInsecureLocalHttpChange = viewModel::updateAllowInsecureLocalHttp,
                                 )
                                 ConnectionStatusFeedback(testState = testState)
                             }
@@ -597,6 +701,15 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .testTag("settings_webdav_url_input"),
                         )
+
+                        if (TransportSecurity.isInsecureHttpUrl(draft.webDavUrl) || draft.allowInsecureLocalHttp) {
+                            InsecureHttpWarningSection(
+                                urlValue = draft.webDavUrl,
+                                checked = draft.allowInsecureLocalHttp,
+                                onCheckedChange = viewModel::updateAllowInsecureLocalHttp,
+                                tag = "settings_webdav_allow_http_switch",
+                            )
+                        }
 
                         OutlinedTextField(
                             value = draft.username,
@@ -906,6 +1019,18 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Exporter les données en JSON")
                         }
+                        OutlinedButton(
+                            onClick = {
+                                importJsonLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                            },
+                            enabled = !isImportingJson,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("settings_import_json_button"),
+                        ) {
+                            Text(if (isImportingJson) "Lecture du fichier…" else "Importer un export JSON")
+                        }
                     }
                 }
 
@@ -1090,6 +1215,43 @@ fun SettingsScreen(
                 showRemoteFolderPicker = false
             },
             onDismiss = { showRemoteFolderPicker = false },
+        )
+    }
+
+    pendingDestinationWarning?.let { warning ->
+        AlertDialog(
+            onDismissRequest = viewModel::cancelDestinationChange,
+            title = { Text(warning.title) },
+            text = { Text(warning.message, style = MaterialTheme.typography.bodyMedium) },
+            confirmButton = {
+                Button(
+                    onClick = viewModel::confirmDestinationChange,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("settings_confirm_destination_change_button"),
+                ) {
+                    Text("Continuer")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = viewModel::cancelDestinationChange,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("settings_cancel_destination_change_button"),
+                ) {
+                    Text("Annuler")
+                }
+            },
+        )
+    }
+
+    pendingImportPreview?.let { preview ->
+        JsonImportConfirmDialog(
+            export = preview,
+            isImporting = isImportingJson,
+            onConfirm = viewModel::confirmPendingImport,
+            onDismiss = viewModel::cancelPendingImport,
         )
     }
 
