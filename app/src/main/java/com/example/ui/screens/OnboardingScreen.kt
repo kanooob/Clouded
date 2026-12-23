@@ -79,7 +79,12 @@ import com.example.data.local.BackupScheduleFrequency
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import com.example.domain.BackupPathSpec
+import com.example.ui.components.BackupFolderSelectorContent
+import com.example.ui.components.CloudDavConfigForm
+import com.example.ui.components.NfsConfigForm
+import com.example.ui.components.RemoteFolderPickerDialog
 import com.example.ui.components.S3ConfigForm
+import com.example.ui.components.SmbConfigForm
 import com.example.ui.components.StorageModeOptionTile
 import com.example.ui.theme.LocalVaultStatusColors
 import com.example.ui.viewmodel.ConnectionTestState
@@ -95,6 +100,7 @@ fun OnboardingScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    var showRemoteFolderPicker by remember { mutableStateOf(false) }
 
     val restoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -231,11 +237,29 @@ fun OnboardingScreen(
                                 testState = state.connectionTest,
                                 localLocationLabel = viewModel.getLocalDisplayLocation(state.draft),
                                 onSelectMode = viewModel::updateStorageMode,
+                                onBackupFolderChange = viewModel::updateBackupFolder,
+                                onBrowseRemoteFolder = { showRemoteFolderPicker = true },
                                 onPickFolder = { folderPickerLauncher.launch(null) },
                                 onResetFolder = { viewModel.updateLocalTreeUri("") },
                                 onWebDavUrlChange = viewModel::updateWebDavUrl,
                                 onUsernameChange = viewModel::updateUsername,
                                 onPasswordChange = viewModel::updatePassword,
+                                onNextcloudUrlChange = viewModel::updateNextcloudUrl,
+                                onNextcloudUsernameChange = viewModel::updateNextcloudUsername,
+                                onNextcloudPasswordChange = viewModel::updateNextcloudPassword,
+                                onOwncloudUrlChange = viewModel::updateOwncloudUrl,
+                                onOwncloudUsernameChange = viewModel::updateOwncloudUsername,
+                                onOwncloudPasswordChange = viewModel::updateOwncloudPassword,
+                                onSmbHostChange = viewModel::updateSmbHost,
+                                onSmbPortChange = viewModel::updateSmbPort,
+                                onSmbShareChange = viewModel::updateSmbShare,
+                                onSmbDomainChange = viewModel::updateSmbDomain,
+                                onSmbUsernameChange = viewModel::updateSmbUsername,
+                                onSmbPasswordChange = viewModel::updateSmbPassword,
+                                onNfsHostChange = viewModel::updateNfsHost,
+                                onNfsExportChange = viewModel::updateNfsExport,
+                                onNfsUidChange = viewModel::updateNfsUid,
+                                onNfsGidChange = viewModel::updateNfsGid,
                                 onS3EndpointChange = viewModel::updateS3Endpoint,
                                 onS3BucketChange = viewModel::updateS3Bucket,
                                 onS3RegionChange = viewModel::updateS3Region,
@@ -349,6 +373,20 @@ fun OnboardingScreen(
                 }
             }
         }
+    }
+
+    if (showRemoteFolderPicker) {
+        RemoteFolderPickerDialog(
+            initialPath = state.draft.effectiveBackupFolder,
+            storageLabel = state.draft.storageMode.displayName,
+            onListSubdirectories = viewModel::listRemoteSubdirectories,
+            onCreateDirectory = viewModel::createRemoteDirectory,
+            onSelectFolder = { chosen ->
+                viewModel.updateBackupFolder(chosen)
+                showRemoteFolderPicker = false
+            },
+            onDismiss = { showRemoteFolderPicker = false },
+        )
     }
 }
 
@@ -490,11 +528,29 @@ private fun StorageSetupStep(
     testState: ConnectionTestState,
     localLocationLabel: String,
     onSelectMode: (StorageMode) -> Unit,
+    onBackupFolderChange: (String) -> Unit,
+    onBrowseRemoteFolder: () -> Unit,
     onPickFolder: () -> Unit,
     onResetFolder: () -> Unit,
     onWebDavUrlChange: (String) -> Unit,
     onUsernameChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
+    onNextcloudUrlChange: (String) -> Unit,
+    onNextcloudUsernameChange: (String) -> Unit,
+    onNextcloudPasswordChange: (String) -> Unit,
+    onOwncloudUrlChange: (String) -> Unit,
+    onOwncloudUsernameChange: (String) -> Unit,
+    onOwncloudPasswordChange: (String) -> Unit,
+    onSmbHostChange: (String) -> Unit,
+    onSmbPortChange: (String) -> Unit,
+    onSmbShareChange: (String) -> Unit,
+    onSmbDomainChange: (String) -> Unit,
+    onSmbUsernameChange: (String) -> Unit,
+    onSmbPasswordChange: (String) -> Unit,
+    onNfsHostChange: (String) -> Unit,
+    onNfsExportChange: (String) -> Unit,
+    onNfsUidChange: (String) -> Unit,
+    onNfsGidChange: (String) -> Unit,
     onS3EndpointChange: (String) -> Unit,
     onS3BucketChange: (String) -> Unit,
     onS3RegionChange: (String) -> Unit,
@@ -687,54 +743,176 @@ private fun StorageSetupStep(
                 }
             }
 
+            StorageMode.NEXTCLOUD -> {
+                OnboardingRemoteCard(title = "Connexion Nextcloud") {
+                    CloudDavConfigForm(
+                        serviceName = "Nextcloud",
+                        urlValue = draft.nextcloudUrl,
+                        urlPlaceholder = "https://cloud.exemple.fr",
+                        usernameValue = draft.nextcloudUsername,
+                        passwordValue = draft.nextcloudPassword,
+                        testState = testState,
+                        onUrlChange = onNextcloudUrlChange,
+                        onUsernameChange = onNextcloudUsernameChange,
+                        onPasswordChange = onNextcloudPasswordChange,
+                        onTestConnection = onTestConnection,
+                        onSave = onTestConnection,
+                        tagPrefix = "onboarding_nextcloud",
+                    )
+                    OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
+                    OnboardingConnectionFeedback(testState)
+                }
+            }
+
+            StorageMode.OWNCLOUD -> {
+                OnboardingRemoteCard(title = "Connexion ownCloud") {
+                    CloudDavConfigForm(
+                        serviceName = "ownCloud",
+                        urlValue = draft.owncloudUrl,
+                        urlPlaceholder = "https://owncloud.exemple.fr",
+                        usernameValue = draft.owncloudUsername,
+                        passwordValue = draft.owncloudPassword,
+                        testState = testState,
+                        onUrlChange = onOwncloudUrlChange,
+                        onUsernameChange = onOwncloudUsernameChange,
+                        onPasswordChange = onOwncloudPasswordChange,
+                        onTestConnection = onTestConnection,
+                        onSave = onTestConnection,
+                        tagPrefix = "onboarding_owncloud",
+                    )
+                    OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
+                    OnboardingConnectionFeedback(testState)
+                }
+            }
+
+            StorageMode.SMB -> {
+                OnboardingRemoteCard(title = "Connexion SMB / Samba") {
+                    SmbConfigForm(
+                        draft = draft,
+                        testState = testState,
+                        onHostChange = onSmbHostChange,
+                        onPortChange = onSmbPortChange,
+                        onShareChange = onSmbShareChange,
+                        onDomainChange = onSmbDomainChange,
+                        onUsernameChange = onSmbUsernameChange,
+                        onPasswordChange = onSmbPasswordChange,
+                        onTestConnection = onTestConnection,
+                        onSave = onTestConnection,
+                    )
+                    OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
+                    OnboardingConnectionFeedback(testState)
+                }
+            }
+
+            StorageMode.NFS -> {
+                OnboardingRemoteCard(title = "Connexion NFS (v3)") {
+                    NfsConfigForm(
+                        draft = draft,
+                        testState = testState,
+                        onHostChange = onNfsHostChange,
+                        onExportChange = onNfsExportChange,
+                        onUidChange = onNfsUidChange,
+                        onGidChange = onNfsGidChange,
+                        onTestConnection = onTestConnection,
+                        onSave = onTestConnection,
+                    )
+                    OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
+                    OnboardingConnectionFeedback(testState)
+                }
+            }
+
             StorageMode.S3_COMPATIBLE -> {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
-                    color = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "Connexion S3 compatible",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        S3ConfigForm(
-                            draft = draft,
-                            testState = testState,
-                            onEndpointChange = onS3EndpointChange,
-                            onBucketChange = onS3BucketChange,
-                            onRegionChange = onS3RegionChange,
-                            onAccessKeyChange = onS3AccessKeyChange,
-                            onSecretKeyChange = onS3SecretKeyChange,
-                            onPrefixChange = onS3PrefixChange,
-                            onForcePathStyleChange = onS3ForcePathStyleChange,
-                            onTestConnection = onTestConnection,
-                            onSave = onTestConnection,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Synchroniser en Wi-Fi uniquement",
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = draft.wifiOnly,
-                                onCheckedChange = onWifiOnlyChange,
-                            )
-                        }
-                        OnboardingConnectionFeedback(testState)
-                    }
+                OnboardingRemoteCard(title = "Connexion S3 compatible") {
+                    S3ConfigForm(
+                        draft = draft,
+                        testState = testState,
+                        onEndpointChange = onS3EndpointChange,
+                        onBucketChange = onS3BucketChange,
+                        onRegionChange = onS3RegionChange,
+                        onAccessKeyChange = onS3AccessKeyChange,
+                        onSecretKeyChange = onS3SecretKeyChange,
+                        onPrefixChange = onS3PrefixChange,
+                        onForcePathStyleChange = onS3ForcePathStyleChange,
+                        onTestConnection = onTestConnection,
+                        onSave = onTestConnection,
+                    )
+                    OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
+                    OnboardingConnectionFeedback(testState)
                 }
             }
         }
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Dossier de sauvegarde",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                BackupFolderSelectorContent(
+                    draft = draft,
+                    onBackupFolderChange = onBackupFolderChange,
+                    onBrowseClick = when {
+                        draft.supportsRemoteFolderBrowser -> onBrowseRemoteFolder
+                        draft.storageMode == StorageMode.SAF_FOLDER -> onPickFolder
+                        else -> null
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnboardingRemoteCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            content()
+        }
+    }
+}
+
+@Composable
+private fun OnboardingWifiSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "Synchroniser en Wi-Fi uniquement",
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }
 

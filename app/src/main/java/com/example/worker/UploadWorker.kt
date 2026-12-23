@@ -30,6 +30,8 @@ class UploadWorker(
         val backupDao = app.container.database.backupDao()
         val settingsRepo = app.container.settingsRepository
         val webDavClient = app.container.webDavClient
+        val smbClient = app.container.smbStorageClient
+        val nfsClient = app.container.nfsStorageClient
         val s3Client = app.container.s3StorageClient
 
         val record = backupDao.getById(recordId) ?: return Result.failure()
@@ -46,6 +48,16 @@ class UploadWorker(
         }
 
         val settings = settingsRepo.currentSettings()
+        val folderSegments = BackupPathSpec.extractParentFolderSegments(record.remotePath)
+            .ifEmpty {
+                BackupPathSpec.buildRemoteFolderSegments(
+                    vaultUser = record.vaultUser,
+                    system = record.systemName,
+                    packageId = record.callingPackage,
+                    rootFolder = settings.effectiveBackupFolder,
+                )
+            }
+
         when (settings.storageMode) {
             StorageMode.LOCAL, StorageMode.SAF_FOLDER -> {
                 val localSave = app.container.localVaultStorage.saveBackup(
@@ -56,24 +68,17 @@ class UploadWorker(
                     fileName = record.fileName,
                     sourceFile = localFile,
                 )
-                return if (localSave.isSuccess) {
-                    localFile.delete()
-                    backupDao.updateTransferState(
-                        id = recordId,
-                        status = TransferStatus.SYNCED,
-                        errorMessage = null,
-                        localPath = null,
-                    )
-                    app.container.backupRepository.enforceRetentionPolicy(
-                        packageId = record.callingPackage,
-                        systemName = record.systemName,
-                        vaultUser = record.vaultUser,
-                    )
-                    Result.success()
-                } else {
-                    val msg = localSave.exceptionOrNull()?.message ?: "Erreur d'écriture locale"
-                    handleTransferFailure(backupDao, recordId, localPath, msg)
-                }
+                return finishOrRetry(
+                    result = localSave,
+                    backupDao = backupDao,
+                    recordId = recordId,
+                    localFile = localFile,
+                    localPath = localPath,
+                    callingPackage = record.callingPackage,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    fallbackError = "Erreur d'écriture locale",
+                )
             }
 
             StorageMode.S3_COMPATIBLE -> {
@@ -86,66 +91,41 @@ class UploadWorker(
                     )
                     return Result.failure()
                 }
-
-                backupDao.updateTransferState(
-                    id = recordId,
-                    status = TransferStatus.IN_PROGRESS,
-                    errorMessage = null,
-                    localPath = localPath,
-                )
-
+                markInProgress(backupDao, recordId, localPath)
                 val uploadResult = s3Client.uploadFile(
                     settings = settings,
                     remoteRelativePath = record.remotePath,
                     localFile = localFile,
                 )
-                return if (uploadResult.isSuccess) {
-                    localFile.delete()
-                    backupDao.updateTransferState(
-                        id = recordId,
-                        status = TransferStatus.SYNCED,
-                        errorMessage = null,
-                        localPath = null,
-                    )
-                    app.container.backupRepository.enforceRetentionPolicy(
-                        packageId = record.callingPackage,
-                        systemName = record.systemName,
-                        vaultUser = record.vaultUser,
-                    )
-                    Result.success()
-                } else {
-                    val msg = uploadResult.exceptionOrNull()?.message ?: "Erreur lors de l'envoi S3"
-                    handleTransferFailure(backupDao, recordId, localPath, msg)
-                }
+                return finishOrRetry(
+                    result = uploadResult,
+                    backupDao = backupDao,
+                    recordId = recordId,
+                    localFile = localFile,
+                    localPath = localPath,
+                    callingPackage = record.callingPackage,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    fallbackError = "Erreur lors de l'envoi S3",
+                )
             }
 
-            StorageMode.WEBDAV -> {
-                if (!settings.isServerConfigured) {
+            StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD -> {
+                if (!settings.isStorageConfigured) {
                     backupDao.updateTransferState(
                         id = recordId,
                         status = TransferStatus.ERROR,
-                        errorMessage = "Serveur WebDAV non configuré.",
+                        errorMessage = "Serveur ${settings.storageMode.shortLabel} non configuré.",
                         localPath = localPath,
                     )
                     return Result.failure()
                 }
-
-                backupDao.updateTransferState(
-                    id = recordId,
-                    status = TransferStatus.IN_PROGRESS,
-                    errorMessage = null,
-                    localPath = localPath,
-                )
-
-                val folderSegments = BackupPathSpec.buildRemoteFolderSegments(
-                    vaultUser = record.vaultUser,
-                    system = record.systemName,
-                    packageId = record.callingPackage,
-                )
+                markInProgress(backupDao, recordId, localPath)
 
                 val mkcolResult = webDavClient.ensureDirectoryHierarchy(settings, folderSegments)
                 if (mkcolResult.isFailure) {
-                    val msg = mkcolResult.exceptionOrNull()?.message ?: "Erreur MKCOL WebDAV"
+                    val msg = mkcolResult.exceptionOrNull()?.message
+                        ?: "Erreur MKCOL ${settings.storageMode.shortLabel}"
                     return handleTransferFailure(backupDao, recordId, localPath, msg)
                 }
 
@@ -154,25 +134,121 @@ class UploadWorker(
                     remoteRelativePath = record.remotePath,
                     localFile = localFile,
                 )
-                return if (uploadResult.isSuccess) {
-                    localFile.delete()
+                return finishOrRetry(
+                    result = uploadResult,
+                    backupDao = backupDao,
+                    recordId = recordId,
+                    localFile = localFile,
+                    localPath = localPath,
+                    callingPackage = record.callingPackage,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    fallbackError = "Erreur lors de l'envoi ${settings.storageMode.shortLabel}",
+                )
+            }
+
+            StorageMode.SMB -> {
+                if (!settings.isSmbConfigured) {
                     backupDao.updateTransferState(
                         id = recordId,
-                        status = TransferStatus.SYNCED,
-                        errorMessage = null,
-                        localPath = null,
+                        status = TransferStatus.ERROR,
+                        errorMessage = "Partage SMB non configuré.",
+                        localPath = localPath,
                     )
-                    app.container.backupRepository.enforceRetentionPolicy(
-                        packageId = record.callingPackage,
-                        systemName = record.systemName,
-                        vaultUser = record.vaultUser,
-                    )
-                    Result.success()
-                } else {
-                    val msg = uploadResult.exceptionOrNull()?.message ?: "Erreur lors de l'envoi WebDAV"
-                    handleTransferFailure(backupDao, recordId, localPath, msg)
+                    return Result.failure()
                 }
+                markInProgress(backupDao, recordId, localPath)
+                val uploadResult = smbClient.uploadFile(
+                    settings = settings,
+                    remoteRelativePath = record.remotePath,
+                    localFile = localFile,
+                )
+                return finishOrRetry(
+                    result = uploadResult,
+                    backupDao = backupDao,
+                    recordId = recordId,
+                    localFile = localFile,
+                    localPath = localPath,
+                    callingPackage = record.callingPackage,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    fallbackError = "Erreur lors de l'envoi SMB",
+                )
             }
+
+            StorageMode.NFS -> {
+                if (!settings.isNfsConfigured) {
+                    backupDao.updateTransferState(
+                        id = recordId,
+                        status = TransferStatus.ERROR,
+                        errorMessage = "Serveur NFS non configuré.",
+                        localPath = localPath,
+                    )
+                    return Result.failure()
+                }
+                markInProgress(backupDao, recordId, localPath)
+                val uploadResult = nfsClient.uploadFile(
+                    settings = settings,
+                    remoteRelativePath = record.remotePath,
+                    localFile = localFile,
+                )
+                return finishOrRetry(
+                    result = uploadResult,
+                    backupDao = backupDao,
+                    recordId = recordId,
+                    localFile = localFile,
+                    localPath = localPath,
+                    callingPackage = record.callingPackage,
+                    systemName = record.systemName,
+                    vaultUser = record.vaultUser,
+                    fallbackError = "Erreur lors de l'envoi NFS",
+                )
+            }
+        }
+    }
+
+    private suspend fun markInProgress(
+        backupDao: com.example.data.local.BackupDao,
+        recordId: Long,
+        localPath: String,
+    ) {
+        backupDao.updateTransferState(
+            id = recordId,
+            status = TransferStatus.IN_PROGRESS,
+            errorMessage = null,
+            localPath = localPath,
+        )
+    }
+
+    private suspend fun finishOrRetry(
+        result: kotlin.Result<Unit>,
+        backupDao: com.example.data.local.BackupDao,
+        recordId: Long,
+        localFile: File,
+        localPath: String,
+        callingPackage: String,
+        systemName: String,
+        vaultUser: String,
+        fallbackError: String,
+    ): Result {
+        val app = applicationContext as CloudedApplication
+        return if (result.isSuccess) {
+            localFile.delete()
+            backupDao.updateTransferState(
+                id = recordId,
+                status = TransferStatus.SYNCED,
+                errorMessage = null,
+                localPath = null,
+            )
+            app.container.backupRepository.enforceRetentionPolicy(
+                packageId = callingPackage,
+                systemName = systemName,
+                vaultUser = vaultUser,
+            )
+            Result.success()
+        } else {
+            val msg = result.exceptionOrNull()?.message ?: fallbackError
+            handleTransferFailure(backupDao, recordId, localPath, msg)
         }
     }
 

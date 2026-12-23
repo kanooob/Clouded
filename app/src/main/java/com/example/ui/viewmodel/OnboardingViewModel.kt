@@ -30,6 +30,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     private val backupRepo = container.backupRepository
     private val localVaultStorage = container.localVaultStorage
     private val webDavClient = container.webDavClient
+    private val smbStorageClient = container.smbStorageClient
+    private val nfsStorageClient = container.nfsStorageClient
     private val s3StorageClient = container.s3StorageClient
 
     private val _uiState = MutableStateFlow(
@@ -45,6 +47,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.value = _uiState.value.copy(
             draft = _uiState.value.draft.copy(vaultUser = value),
             errorMessage = null,
+        )
+    }
+
+    fun updateBackupFolder(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(backupFolder = value),
+            connectionTest = ConnectionTestState.Idle,
         )
     }
 
@@ -86,6 +95,125 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     fun updatePassword(value: String) {
         _uiState.value = _uiState.value.copy(
             draft = _uiState.value.draft.copy(password = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateNextcloudUrl(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nextcloudUrl = value),
+            connectionTest = ConnectionTestState.Idle,
+            errorMessage = null,
+        )
+    }
+
+    fun updateNextcloudUsername(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nextcloudUsername = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateNextcloudPassword(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nextcloudPassword = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateOwncloudUrl(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(owncloudUrl = value),
+            connectionTest = ConnectionTestState.Idle,
+            errorMessage = null,
+        )
+    }
+
+    fun updateOwncloudUsername(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(owncloudUsername = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateOwncloudPassword(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(owncloudPassword = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateSmbHost(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(smbHost = value),
+            connectionTest = ConnectionTestState.Idle,
+            errorMessage = null,
+        )
+    }
+
+    fun updateSmbPort(value: String) {
+        val port = value.filter { it.isDigit() }.toIntOrNull() ?: 445
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(smbPort = port),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateSmbShare(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(smbShare = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateSmbDomain(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(smbDomain = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateSmbUsername(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(smbUsername = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateSmbPassword(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(smbPassword = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateNfsHost(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nfsHost = value),
+            connectionTest = ConnectionTestState.Idle,
+            errorMessage = null,
+        )
+    }
+
+    fun updateNfsExport(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nfsExport = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateNfsUid(value: String) {
+        val uid = value.filter { it.isDigit() }.toIntOrNull() ?: 0
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nfsUid = uid),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
+    fun updateNfsGid(value: String) {
+        val gid = value.filter { it.isDigit() }.toIntOrNull() ?: 0
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(nfsGid = gid),
             connectionTest = ConnectionTestState.Idle,
         )
     }
@@ -161,6 +289,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     fun getLocalDisplayLocation(settings: VaultSettings): String =
         localVaultStorage.getDisplayLocation(settings)
 
+    suspend fun listRemoteSubdirectories(path: String): Result<List<String>> =
+        backupRepo.listRemoteSubdirectories(_uiState.value.draft, path)
+
+    suspend fun createRemoteDirectory(path: String): Result<Unit> =
+        backupRepo.createRemoteDirectory(_uiState.value.draft, path)
+
     fun nextStep() {
         val current = _uiState.value
         if (current.step == 0) {
@@ -174,7 +308,11 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             if (!current.draft.isModeConfigured(mode)) {
                 val hint = when (mode) {
                     StorageMode.SAF_FOLDER -> "Choisissez un dossier externe ou sélectionnez Stockage interne."
+                    StorageMode.NEXTCLOUD -> "Renseignez l'URL Nextcloud, l'utilisateur et le mot de passe d'application."
+                    StorageMode.OWNCLOUD -> "Renseignez l'URL ownCloud, l'utilisateur et le mot de passe."
                     StorageMode.WEBDAV -> "Renseignez l'URL complète du serveur WebDAV (https://...)."
+                    StorageMode.SMB -> "Renseignez l'hôte SMB et le nom du partage."
+                    StorageMode.NFS -> "Renseignez l'hôte NFS et le chemin d'export (ex: /volume1/backups)."
                     StorageMode.S3_COMPATIBLE -> "Renseignez l'endpoint, le bucket et vos clés S3."
                     StorageMode.LOCAL -> ""
                 }
@@ -209,7 +347,10 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             )
             val result = when (snapshot.storageMode) {
                 StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.verifyStorage(snapshot)
-                StorageMode.WEBDAV -> webDavClient.testConnection(snapshot)
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.testConnection(snapshot)
+                StorageMode.SMB -> smbStorageClient.testConnection(snapshot)
+                StorageMode.NFS -> nfsStorageClient.testConnection(snapshot)
                 StorageMode.S3_COMPATIBLE -> s3StorageClient.testConnection(snapshot)
             }
             _uiState.value = _uiState.value.copy(

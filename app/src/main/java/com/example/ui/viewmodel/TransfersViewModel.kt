@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +16,7 @@ import com.example.data.prefs.VaultSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -100,6 +102,8 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
     private val selectedSort = MutableStateFlow(TransferSort.RECENT)
     private val searchQuery = MutableStateFlow("")
     private val feedbackMessage = MutableStateFlow<String?>(null)
+    private val _shareIntent = MutableStateFlow<Intent?>(null)
+    val shareIntent: StateFlow<Intent?> = _shareIntent.asStateFlow()
 
     private data class FilterParams(
         val filter: TransferFilter,
@@ -288,13 +292,47 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun depositManualBackup(uri: Uri) {
+    fun sendBackup(record: BackupRecord) {
+        viewModelScope.launch {
+            feedbackMessage.value = "Préparation de l'envoi…"
+            val result = backupRepo.prepareBackupShareIntent(
+                packageId = record.callingPackage,
+                systemName = record.systemName,
+                fileName = record.fileName,
+                localPathOverride = record.localPath,
+                remotePathOverride = record.remotePath,
+            )
+            if (result.isSuccess) {
+                _shareIntent.value = result.getOrThrow()
+            } else {
+                feedbackMessage.value = result.exceptionOrNull()?.message
+                    ?: "Impossible de préparer la sauvegarde pour l'envoi."
+            }
+        }
+    }
+
+    fun shareLatestSyncedBackup() {
+        val latest = uiState.value.allRecords.firstOrNull { it.status == TransferStatus.SYNCED }
+            ?: uiState.value.allRecords.firstOrNull()
+        if (latest == null) {
+            feedbackMessage.value = "Aucune sauvegarde disponible à partager."
+            return
+        }
+        sendBackup(latest)
+    }
+
+    fun clearShareIntent() {
+        _shareIntent.value = null
+    }
+
+    fun depositManualBackup(uri: Uri, customAppName: String? = null) {
         viewModelScope.launch {
             val app = getApplication<CloudedApplication>()
+            val resolvedAppName = customAppName?.trim()?.ifBlank { null } ?: "clouded_manual"
             val result = backupRepo.stageAndEnqueueDeposit(
                 sourceUri = uri,
                 callingPackage = app.packageName,
-                extraAppName = "clouded_manual",
+                extraAppName = resolvedAppName,
                 extraExtension = null,
                 extraSystem = "android",
                 verifyCallerOwnership = false,
@@ -302,14 +340,14 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
             feedbackMessage.value = if (result.isSuccess) {
                 val rec = result.getOrThrow()
                 if (rec.status == TransferStatus.SYNCED) {
-                    "Sauvegarde enregistrée : ${rec.fileName}"
+                    "Sauvegarde envoyée : ${rec.fileName}"
                 } else if (rec.status == TransferStatus.ERROR) {
-                    rec.errorMessage ?: "Erreur lors du dépôt."
+                    rec.errorMessage ?: "Erreur lors de l'envoi."
                 } else {
                     "Fichier mis en file : ${rec.fileName}"
                 }
             } else {
-                result.exceptionOrNull()?.message ?: "Impossible de déposer le fichier."
+                result.exceptionOrNull()?.message ?: "Impossible d'envoyer le fichier."
             }
         }
     }

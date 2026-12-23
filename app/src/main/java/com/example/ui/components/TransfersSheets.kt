@@ -17,12 +17,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,6 +44,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -48,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.BackupRecord
+import com.example.data.prefs.VaultSettings
 import com.example.ui.util.Formatters
 import com.example.ui.viewmodel.LinkedAppSummary
 import com.example.ui.viewmodel.TransferFilter
@@ -59,6 +67,7 @@ fun AppBackupsSheet(
     app: LinkedAppSummary,
     onRequestBackupNow: () -> Unit,
     onRetry: (Long) -> Unit,
+    onSendBackup: (BackupRecord) -> Unit,
     onDelete: (BackupRecord) -> Unit,
     onMessage: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -188,6 +197,7 @@ fun AppBackupsSheet(
                         TransferRecordCard(
                             record = record,
                             onRetry = { onRetry(record.id) },
+                            onSend = { onSendBackup(record) },
                             onDelete = { onDelete(record) },
                             onMessage = onMessage,
                         )
@@ -207,6 +217,7 @@ fun ActionHistorySheet(
     onCycleSort: () -> Unit,
     onRetry: (Long) -> Unit,
     onRetryAllErrors: () -> Unit,
+    onSendBackup: (BackupRecord) -> Unit,
     onDelete: (BackupRecord) -> Unit,
     onOpenExport: () -> Unit,
     onRequestClearSynced: () -> Unit,
@@ -401,6 +412,7 @@ fun ActionHistorySheet(
                         TransferRecordCard(
                             record = record,
                             onRetry = { onRetry(record.id) },
+                            onSend = { onSendBackup(record) },
                             onDelete = { onDelete(record) },
                             onMessage = onMessage,
                         )
@@ -410,3 +422,175 @@ fun ActionHistorySheet(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SendBackupSheet(
+    settings: VaultSettings,
+    latestRecord: BackupRecord?,
+    onPickFileToSend: (String) -> Unit,
+    onShareLatestBackup: () -> Unit,
+    onOpenJsonExport: () -> Unit,
+    onOpenStorageSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var appLabel by remember { mutableStateOf("") }
+    val destinationLabel = "${settings.storageMode.shortLabel} · ${settings.effectiveBackupFolder}/${settings.vaultUser}/"
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        modifier = Modifier.testTag("send_backup_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudUpload,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Envoyer une sauvegarde",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        text = destinationLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Fermer",
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Envoyer un fichier vers votre stockage",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    OutlinedTextField(
+                        value = appLabel,
+                        onValueChange = { appLabel = it },
+                        label = { Text("Nom ou étiquette (optionnel)") },
+                        placeholder = { Text("ex. notes, photos, clouded_manual") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("send_backup_app_label_input"),
+                    )
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            onPickFileToSend(appLabel)
+                        },
+                        enabled = settings.isStorageConfigured,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("send_backup_pick_file_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Choisir un fichier et envoyer")
+                    }
+                    if (!settings.isStorageConfigured) {
+                        TextButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenStorageSettings()
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Configurer le stockage actif")
+                        }
+                    }
+                }
+            }
+
+            if (latestRecord != null) {
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onShareLatestBackup()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("send_backup_share_latest_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Partager : ${latestRecord.fileName}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    onDismiss()
+                    onOpenJsonExport()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("send_backup_export_json_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DataObject,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Exporter ou partager le journal JSON")
+            }
+        }
+    }
+}
+

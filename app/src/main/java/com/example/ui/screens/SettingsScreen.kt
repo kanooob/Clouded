@@ -99,8 +99,13 @@ import com.example.data.prefs.VaultSettingsRepository
 import com.example.domain.BackupPathSpec
 import com.example.ipc.IpcSecurity
 import com.example.ui.components.AppIconBadge
+import com.example.ui.components.BackupFolderSelectorContent
+import com.example.ui.components.CloudDavConfigForm
 import com.example.ui.components.JsonExportSheet
+import com.example.ui.components.NfsConfigForm
+import com.example.ui.components.RemoteFolderPickerDialog
 import com.example.ui.components.S3ConfigForm
+import com.example.ui.components.SmbConfigForm
 import com.example.ui.components.StorageModeOptionTile
 import com.example.ui.theme.LocalVaultStatusColors
 import com.example.ui.util.Formatters
@@ -126,6 +131,7 @@ fun SettingsScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var showDeveloperGuide by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showRemoteFolderPicker by remember { mutableStateOf(false) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -202,7 +208,7 @@ fun SettingsScreen(
                 item {
                     SectionCard(
                         icon = Icons.Rounded.Person,
-                        title = "Profil utilisateur",
+                        title = "Profil & dossier de sauvegarde",
                     ) {
                         OutlinedTextField(
                             value = draft.vaultUser,
@@ -214,24 +220,16 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .testTag("settings_vault_user_input"),
                         )
-                        val previewUser = BackupPathSpec.sanitizeUser(draft.vaultUser)
-                        val pathPrefix = if (draft.storageMode == StorageMode.S3_COMPATIBLE && draft.s3Prefix.isNotBlank()) {
-                            "${draft.s3Prefix.trim('/')}/"
-                        } else {
-                            ""
-                        }
-                        val pathLabel = "Chemin (${draft.storageMode.shortLabel}) : ${pathPrefix}backup/$previewUser/android/<app_id>/<ts>-<app>.<ext>"
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = pathLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                        BackupFolderSelectorContent(
+                            draft = draft,
+                            onBackupFolderChange = viewModel::updateBackupFolder,
+                            onBrowseClick = when {
+                                draft.supportsRemoteFolderBrowser -> ({ showRemoteFolderPicker = true })
+                                draft.storageMode == StorageMode.SAF_FOLDER -> ({ folderPickerLauncher.launch(null) })
+                                else -> null
+                            },
+                        )
                     }
                 }
 
@@ -376,6 +374,100 @@ fun SettingsScreen(
                                     }
                                 }
 
+                                ConnectionStatusFeedback(testState = testState)
+                            }
+                        }
+                    }
+
+                    StorageMode.NEXTCLOUD -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.CloudQueue,
+                                title = "Serveur Nextcloud",
+                            ) {
+                                CloudDavConfigForm(
+                                    serviceName = "Nextcloud",
+                                    urlValue = draft.nextcloudUrl,
+                                    urlPlaceholder = "https://cloud.exemple.fr",
+                                    usernameValue = draft.nextcloudUsername,
+                                    passwordValue = draft.nextcloudPassword,
+                                    testState = testState,
+                                    onUrlChange = viewModel::updateNextcloudUrl,
+                                    onUsernameChange = viewModel::updateNextcloudUsername,
+                                    onPasswordChange = viewModel::updateNextcloudPassword,
+                                    onTestConnection = viewModel::testConnection,
+                                    onSave = viewModel::saveSettings,
+                                    tagPrefix = "settings_nextcloud",
+                                )
+                                ConnectionStatusFeedback(testState = testState)
+                            }
+                        }
+                    }
+
+                    StorageMode.OWNCLOUD -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.CloudQueue,
+                                title = "Serveur ownCloud",
+                            ) {
+                                CloudDavConfigForm(
+                                    serviceName = "ownCloud",
+                                    urlValue = draft.owncloudUrl,
+                                    urlPlaceholder = "https://owncloud.exemple.fr",
+                                    usernameValue = draft.owncloudUsername,
+                                    passwordValue = draft.owncloudPassword,
+                                    testState = testState,
+                                    onUrlChange = viewModel::updateOwncloudUrl,
+                                    onUsernameChange = viewModel::updateOwncloudUsername,
+                                    onPasswordChange = viewModel::updateOwncloudPassword,
+                                    onTestConnection = viewModel::testConnection,
+                                    onSave = viewModel::saveSettings,
+                                    tagPrefix = "settings_owncloud",
+                                )
+                                ConnectionStatusFeedback(testState = testState)
+                            }
+                        }
+                    }
+
+                    StorageMode.SMB -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.Dns,
+                                title = "Partage réseau SMB / Samba",
+                            ) {
+                                SmbConfigForm(
+                                    draft = draft,
+                                    testState = testState,
+                                    onHostChange = viewModel::updateSmbHost,
+                                    onPortChange = viewModel::updateSmbPort,
+                                    onShareChange = viewModel::updateSmbShare,
+                                    onDomainChange = viewModel::updateSmbDomain,
+                                    onUsernameChange = viewModel::updateSmbUsername,
+                                    onPasswordChange = viewModel::updateSmbPassword,
+                                    onTestConnection = viewModel::testConnection,
+                                    onSave = viewModel::saveSettings,
+                                )
+                                ConnectionStatusFeedback(testState = testState)
+                            }
+                        }
+                    }
+
+                    StorageMode.NFS -> {
+                        item {
+                            SectionCard(
+                                icon = Icons.Rounded.Storage,
+                                title = "Serveur NFS (v3)",
+                            ) {
+                                NfsConfigForm(
+                                    draft = draft,
+                                    testState = testState,
+                                    onHostChange = viewModel::updateNfsHost,
+                                    onExportChange = viewModel::updateNfsExport,
+                                    onUidChange = viewModel::updateNfsUid,
+                                    onGidChange = viewModel::updateNfsGid,
+                                    onTestConnection = viewModel::testConnection,
+                                    onSave = viewModel::saveSettings,
+                                )
                                 ConnectionStatusFeedback(testState = testState)
                             }
                         }
@@ -827,7 +919,7 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "Incrément mineur 3.1.0 : accueil épuré avec stats essentielles, liste des apps liées (logos réels + détail des sauvegardes), historique dédié, assistant de bienvenue 3 étapes avec restauration JSON, rétention automatique et lien GitHub intégré.",
+                                text = "Incrément mineur 3.2.0 : envoi et partage direct de sauvegardes depuis Clouded, nouveaux backends Nextcloud, ownCloud, SMB2/3 et NFSv3, et choix personnalisé du dossier de sauvegarde avec navigateur distant.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -868,6 +960,20 @@ fun SettingsScreen(
             hasActiveFilter = false,
             onDismiss = { showExportSheet = false },
             onResultMessage = { viewModel.showFeedback(it) },
+        )
+    }
+
+    if (showRemoteFolderPicker) {
+        RemoteFolderPickerDialog(
+            initialPath = draft.effectiveBackupFolder,
+            storageLabel = draft.storageMode.displayName,
+            onListSubdirectories = viewModel::listRemoteSubdirectories,
+            onCreateDirectory = viewModel::createRemoteDirectory,
+            onSelectFolder = { chosen ->
+                viewModel.applyBackupFolder(chosen)
+                showRemoteFolderPicker = false
+            },
+            onDismiss = { showRemoteFolderPicker = false },
         )
     }
 }

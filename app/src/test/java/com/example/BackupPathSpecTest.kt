@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.prefs.VaultSettings
 import com.example.domain.BackupPathSpec
 import com.example.ipc.IpcSecurity
 import org.junit.Assert.assertEquals
@@ -66,5 +67,43 @@ class BackupPathSpecTest {
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun `sanitizes custom backup folder and builds paths`() {
+        assertEquals("backup", BackupPathSpec.sanitizeBackupFolder(""))
+        assertEquals("backup", BackupPathSpec.sanitizeBackupFolder("   /  / "))
+        assertEquals("Clouded/Mobile", BackupPathSpec.sanitizeBackupFolder("/Clouded/Mobile/"))
+        assertEquals("Sauvegardes", BackupPathSpec.sanitizeBackupFolder("../Sauvegardes/.."))
+        assertEquals(listOf("Clouded", "Mobile"), BackupPathSpec.backupFolderSegments("Clouded/Mobile"))
+
+        val customPath = BackupPathSpec.buildRemoteFilePath(
+            vaultUser = "Alice",
+            system = "android",
+            packageId = "com.exemple.notes",
+            fileName = "1734098210-notes.zip",
+            rootFolder = "Clouded/Mobile",
+        )
+        assertEquals("Clouded/Mobile/alice/android/com.exemple.notes/1734098210-notes.zip", customPath)
+        assertEquals(
+            listOf("Clouded", "Mobile", "alice", "android", "com.exemple.notes"),
+            BackupPathSpec.extractParentFolderSegments(customPath),
+        )
+    }
+
+    @Test
+    fun `normalizes nextcloud and owncloud dav endpoints`() {
+        assertEquals(
+            "https://cloud.exemple.fr/remote.php/dav/files/alice%40mail.fr",
+            VaultSettings.buildCloudDavUrl("https://cloud.exemple.fr/", "alice@mail.fr"),
+        )
+        assertEquals(
+            "https://cloud.exemple.fr/remote.php/dav/files/bob",
+            VaultSettings.buildCloudDavUrl("https://cloud.exemple.fr/remote.php/dav/files/bob/", "bob"),
+        )
+        assertEquals(
+            "https://cloud.exemple.fr/remote.php/webdav",
+            VaultSettings.buildCloudDavUrl("https://cloud.exemple.fr/remote.php/webdav/", "bob"),
+        )
     }
 }

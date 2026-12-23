@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,12 +16,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,7 +50,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
+import com.example.domain.BackupPathSpec
 import com.example.ui.viewmodel.ConnectionTestState
+
+private val backupFolderPresets = listOf("backup", "Clouded", "Sauvegardes", "Clouded/Mobile")
 
 @Composable
 fun StorageModeOptionTile(
@@ -144,6 +152,409 @@ fun StorageModeOptionTile(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BackupFolderSelectorContent(
+    draft: VaultSettings,
+    onBackupFolderChange: (String) -> Unit,
+    onBrowseClick: (() -> Unit)? = null,
+) {
+    val sanitizedFolder = BackupPathSpec.sanitizeBackupFolder(draft.backupFolder)
+    val sanitizedUser = BackupPathSpec.sanitizeUser(draft.vaultUser)
+    val s3Prefix = if (draft.storageMode == StorageMode.S3_COMPATIBLE && draft.s3Prefix.isNotBlank()) {
+        "${draft.s3Prefix.trim('/')}/"
+    } else {
+        ""
+    }
+
+    Text(
+        text = "Personnalisez le dossier racine utilisé pour ranger vos sauvegardes (${draft.storageMode.shortLabel}).",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedTextField(
+            value = draft.backupFolder,
+            onValueChange = onBackupFolderChange,
+            label = { Text("Dossier de sauvegarde") },
+            placeholder = { Text("backup") },
+            singleLine = true,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("settings_backup_folder_input"),
+        )
+        if (onBrowseClick != null) {
+            OutlinedButton(
+                onClick = onBrowseClick,
+                enabled = draft.isStorageConfigured,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("settings_browse_backup_folder_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FolderOpen,
+                    contentDescription = "Parcourir les dossiers",
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Parcourir")
+            }
+        }
+    }
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        backupFolderPresets.forEach { preset ->
+            FilterChip(
+                selected = sanitizedFolder.equals(preset, ignoreCase = true),
+                onClick = { onBackupFolderChange(preset) },
+                label = { Text(preset) },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("settings_folder_preset_${preset.replace('/', '_').lowercase()}"),
+            )
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = "Chemin final : ${s3Prefix}$sanitizedFolder/$sanitizedUser/android/<app_id>/<ts>-<app>.<ext>",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(10.dp),
+        )
+    }
+}
+
+@Composable
+fun CloudDavConfigForm(
+    serviceName: String,
+    urlValue: String,
+    urlPlaceholder: String,
+    usernameValue: String,
+    passwordValue: String,
+    testState: ConnectionTestState,
+    onUrlChange: (String) -> Unit,
+    onUsernameChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onTestConnection: () -> Unit,
+    onSave: () -> Unit,
+    tagPrefix: String,
+) {
+    var passwordVisible by remember { mutableStateOf(false) }
+    val resolvedEndpoint = remember(urlValue, usernameValue) {
+        VaultSettings.buildCloudDavUrl(urlValue, usernameValue)
+    }
+
+    EncryptionNote("Identifiants & mot de passe d'application chiffrés via Android Keystore (AES-256-GCM)")
+
+    OutlinedTextField(
+        value = urlValue,
+        onValueChange = onUrlChange,
+        label = { Text("URL du serveur $serviceName") },
+        placeholder = { Text(urlPlaceholder) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("${tagPrefix}_url_input"),
+    )
+
+    OutlinedTextField(
+        value = usernameValue,
+        onValueChange = onUsernameChange,
+        label = { Text("Nom d'utilisateur $serviceName") },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("${tagPrefix}_username_input"),
+    )
+
+    OutlinedTextField(
+        value = passwordValue,
+        onValueChange = onPasswordChange,
+        label = { Text("Mot de passe d'application") },
+        singleLine = true,
+        visualTransformation = if (passwordVisible) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        trailingIcon = {
+            IconButton(
+                onClick = { passwordVisible = !passwordVisible },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Icon(
+                    imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = "Afficher ou masquer le mot de passe $serviceName",
+                )
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("${tagPrefix}_password_input"),
+    )
+
+    if (resolvedEndpoint.isNotBlank()) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "Endpoint WebDAV auto : $resolvedEndpoint",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+
+    ActionTestSaveRow(
+        testLabel = "Tester $serviceName",
+        testState = testState,
+        onTestConnection = onTestConnection,
+        onSave = onSave,
+        testTag = "${tagPrefix}_test_button",
+        saveTag = "${tagPrefix}_save_button",
+    )
+}
+
+@Composable
+fun SmbConfigForm(
+    draft: VaultSettings,
+    testState: ConnectionTestState,
+    onHostChange: (String) -> Unit,
+    onPortChange: (String) -> Unit,
+    onShareChange: (String) -> Unit,
+    onDomainChange: (String) -> Unit,
+    onUsernameChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onTestConnection: () -> Unit,
+    onSave: () -> Unit,
+) {
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    EncryptionNote("Identifiants SMB chiffrés via Android Keystore (AES-256-GCM)")
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        OutlinedTextField(
+            value = draft.smbHost,
+            onValueChange = onHostChange,
+            label = { Text("Hôte / IP") },
+            placeholder = { Text("192.168.1.50") },
+            singleLine = true,
+            modifier = Modifier
+                .weight(1.7f)
+                .testTag("settings_smb_host_input"),
+        )
+        OutlinedTextField(
+            value = draft.smbPort.toString(),
+            onValueChange = onPortChange,
+            label = { Text("Port") },
+            placeholder = { Text("445") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier
+                .weight(0.8f)
+                .testTag("settings_smb_port_input"),
+        )
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        OutlinedTextField(
+            value = draft.smbShare,
+            onValueChange = onShareChange,
+            label = { Text("Nom du partage") },
+            placeholder = { Text("backups") },
+            singleLine = true,
+            modifier = Modifier
+                .weight(1.3f)
+                .testTag("settings_smb_share_input"),
+        )
+        OutlinedTextField(
+            value = draft.smbDomain,
+            onValueChange = onDomainChange,
+            label = { Text("Domaine (opt.)") },
+            placeholder = { Text("WORKGROUP") },
+            singleLine = true,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("settings_smb_domain_input"),
+        )
+    }
+
+    OutlinedTextField(
+        value = draft.smbUsername,
+        onValueChange = onUsernameChange,
+        label = { Text("Utilisateur (vide = invité)") },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_smb_username_input"),
+    )
+
+    OutlinedTextField(
+        value = draft.smbPassword,
+        onValueChange = onPasswordChange,
+        label = { Text("Mot de passe") },
+        singleLine = true,
+        visualTransformation = if (passwordVisible) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        trailingIcon = {
+            IconButton(
+                onClick = { passwordVisible = !passwordVisible },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Icon(
+                    imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = "Afficher ou masquer le mot de passe SMB",
+                )
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_smb_password_input"),
+    )
+
+    ActionTestSaveRow(
+        testLabel = "Tester SMB",
+        testState = testState,
+        onTestConnection = onTestConnection,
+        onSave = onSave,
+        testTag = "settings_smb_test_button",
+        saveTag = "settings_smb_save_button",
+    )
+}
+
+@Composable
+fun NfsConfigForm(
+    draft: VaultSettings,
+    testState: ConnectionTestState,
+    onHostChange: (String) -> Unit,
+    onExportChange: (String) -> Unit,
+    onUidChange: (String) -> Unit,
+    onGidChange: (String) -> Unit,
+    onTestConnection: () -> Unit,
+    onSave: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Info,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Client NFSv3 sans root. Sur Linux/NAS, activez l'option « insecure » sur l'export car Android utilise des ports source > 1024.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+
+    OutlinedTextField(
+        value = draft.nfsHost,
+        onValueChange = onHostChange,
+        label = { Text("Hôte / IP du serveur NFS") },
+        placeholder = { Text("192.168.1.50") },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_nfs_host_input"),
+    )
+
+    OutlinedTextField(
+        value = draft.nfsExport,
+        onValueChange = onExportChange,
+        label = { Text("Chemin d'export NFS") },
+        placeholder = { Text("/volume1/backups") },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_nfs_export_input"),
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        OutlinedTextField(
+            value = draft.nfsUid.toString(),
+            onValueChange = onUidChange,
+            label = { Text("UID Unix") },
+            placeholder = { Text("1000") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("settings_nfs_uid_input"),
+        )
+        OutlinedTextField(
+            value = draft.nfsGid.toString(),
+            onValueChange = onGidChange,
+            label = { Text("GID Unix") },
+            placeholder = { Text("1000") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("settings_nfs_gid_input"),
+        )
+    }
+
+    ActionTestSaveRow(
+        testLabel = "Tester NFS",
+        testState = testState,
+        onTestConnection = onTestConnection,
+        onSave = onSave,
+        testTag = "settings_nfs_test_button",
+        saveTag = "settings_nfs_save_button",
+    )
+}
+
 @Composable
 fun S3ConfigForm(
     draft: VaultSettings,
@@ -160,22 +571,7 @@ fun S3ConfigForm(
 ) {
     var secretVisible by remember { mutableStateOf(false) }
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Lock,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = "Clés Access/Secret chiffrées via Android Keystore (AES-256-GCM)",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.secondary,
-        )
-    }
+    EncryptionNote("Clés Access/Secret chiffrées via Android Keystore (AES-256-GCM)")
 
     OutlinedTextField(
         value = draft.s3Endpoint,
@@ -286,6 +682,45 @@ fun S3ConfigForm(
         )
     }
 
+    ActionTestSaveRow(
+        testLabel = "Tester S3",
+        testState = testState,
+        onTestConnection = onTestConnection,
+        onSave = onSave,
+        testTag = "settings_s3_test_button",
+        saveTag = "settings_s3_save_button",
+    )
+}
+
+@Composable
+private fun EncryptionNote(text: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Lock,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+    }
+}
+
+@Composable
+private fun ActionTestSaveRow(
+    testLabel: String,
+    testState: ConnectionTestState,
+    onTestConnection: () -> Unit,
+    onSave: () -> Unit,
+    testTag: String,
+    saveTag: String,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -296,7 +731,7 @@ fun S3ConfigForm(
             modifier = Modifier
                 .weight(1f)
                 .minimumInteractiveComponentSize()
-                .testTag("settings_s3_test_button"),
+                .testTag(testTag),
         ) {
             if (testState is ConnectionTestState.Testing) {
                 CircularProgressIndicator(
@@ -305,7 +740,7 @@ fun S3ConfigForm(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
             }
-            Text("Tester S3")
+            Text(testLabel)
         }
 
         Button(
@@ -313,7 +748,7 @@ fun S3ConfigForm(
             modifier = Modifier
                 .weight(1f)
                 .minimumInteractiveComponentSize()
-                .testTag("settings_s3_save_button"),
+                .testTag(saveTag),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Save,

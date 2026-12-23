@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -25,12 +26,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -64,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,6 +105,8 @@ fun VaultExplorerScreen(
     val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val shareIntent by viewModel.shareIntent.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
     val snackbarHostState = remember { SnackbarHostState() }
     val expandedApps = remember { mutableStateMapOf<String, Boolean>() }
@@ -122,6 +128,24 @@ fun VaultExplorerScreen(
         }
     }
 
+    val uploadDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.uploadManualBackup(uri)
+        }
+    }
+
+    LaunchedEffect(shareIntent) {
+        val intent = shareIntent ?: return@LaunchedEffect
+        runCatching {
+            context.startActivity(Intent.createChooser(intent, "Envoyer la sauvegarde"))
+        }.onFailure {
+            snackbarHostState.showSnackbar("Aucune application disponible pour partager ce fichier.")
+        }
+        viewModel.clearShareIntent()
+    }
+
     LaunchedEffect(actionMessage) {
         if (!actionMessage.isNullOrBlank()) {
             snackbarHostState.showSnackbar(actionMessage!!)
@@ -137,7 +161,11 @@ fun VaultExplorerScreen(
                     val titleText = when (settings.storageMode) {
                         StorageMode.LOCAL -> "Coffre interne"
                         StorageMode.SAF_FOLDER -> "Coffre externe (SAF)"
+                        StorageMode.NEXTCLOUD -> "Coffre Nextcloud"
+                        StorageMode.OWNCLOUD -> "Coffre ownCloud"
                         StorageMode.WEBDAV -> "Coffre WebDAV"
+                        StorageMode.SMB -> "Coffre SMB"
+                        StorageMode.NFS -> "Coffre NFS"
                         StorageMode.S3_COMPATIBLE -> "Coffre S3"
                     }
                     Column {
@@ -146,13 +174,28 @@ fun VaultExplorerScreen(
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = "backup/${settings.vaultUser}/android/",
+                            text = "${settings.effectiveBackupFolder}/${settings.vaultUser}/android/",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
                 actions = {
+                    if (settings.isStorageConfigured) {
+                        IconButton(
+                            onClick = { uploadDocumentLauncher.launch(arrayOf("*/*")) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("explorer_upload_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudUpload,
+                                contentDescription = "Envoyer un fichier dans le coffre",
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { viewModel.refresh() },
                         modifier = Modifier
@@ -192,6 +235,14 @@ fun VaultExplorerScreen(
                         val (title, body) = when (settings.storageMode) {
                             StorageMode.SAF_FOLDER -> "Dossier externe requis" to
                                 "Sélectionnez un dossier sur votre téléphone, carte SD ou clé USB pour explorer vos sauvegardes."
+                            StorageMode.NEXTCLOUD -> "Serveur Nextcloud requis" to
+                                "Configurez l'URL et les identifiants Nextcloud pour explorer et envoyer vos sauvegardes."
+                            StorageMode.OWNCLOUD -> "Serveur ownCloud requis" to
+                                "Configurez l'URL et les identifiants ownCloud pour explorer et envoyer vos sauvegardes."
+                            StorageMode.SMB -> "Partage SMB requis" to
+                                "Configurez l'hôte, le partage et les identifiants SMB (Samba/Windows/NAS) pour explorer vos sauvegardes."
+                            StorageMode.NFS -> "Export NFS requis" to
+                                "Configurez l'hôte et le chemin d'export NFSv3 pour explorer vos sauvegardes."
                             StorageMode.S3_COMPATIBLE -> "Bucket S3 requis" to
                                 "Configurez l'endpoint, le bucket et les clés d'accès S3 pour explorer et gérer vos sauvegardes."
                             else -> "Serveur WebDAV requis" to
@@ -220,7 +271,11 @@ fun VaultExplorerScreen(
                                     text = when (settings.storageMode) {
                                         StorageMode.LOCAL -> "Lecture du coffre interne…"
                                         StorageMode.SAF_FOLDER -> "Lecture du dossier externe…"
+                                        StorageMode.NEXTCLOUD -> "Interrogation Nextcloud (WebDAV)…"
+                                        StorageMode.OWNCLOUD -> "Interrogation ownCloud (WebDAV)…"
                                         StorageMode.WEBDAV -> "Interrogation PROPFIND en cours…"
+                                        StorageMode.SMB -> "Lecture du partage SMB…"
+                                        StorageMode.NFS -> "Lecture de l'export NFS…"
                                         StorageMode.S3_COMPATIBLE -> "Interrogation ListObjectsV2 S3…"
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
@@ -242,14 +297,19 @@ fun VaultExplorerScreen(
 
                     is ExplorerUiState.Success -> {
                         if (state.groups.isEmpty()) {
+                            val rootFolder = settings.effectiveBackupFolder
                             ExplorerMessageCard(
                                 icon = Icons.Rounded.FolderOpen,
                                 title = "Coffre vide pour @${state.vaultUser}",
                                 body = when (settings.storageMode) {
-                                    StorageMode.LOCAL -> "Aucune application n'a encore déposé de sauvegarde dans le coffre interne backup/${state.vaultUser}/android/."
-                                    StorageMode.SAF_FOLDER -> "Aucune application n'a encore déposé de sauvegarde dans votre dossier externe backup/${state.vaultUser}/android/."
-                                    StorageMode.S3_COMPATIBLE -> "Aucun objet n'a encore été envoyé dans votre bucket S3 sous backup/${state.vaultUser}/android/."
-                                    StorageMode.WEBDAV -> "Aucune application n'a encore synchronisé de sauvegarde dans backup/${state.vaultUser}/android/."
+                                    StorageMode.LOCAL -> "Aucune application n'a encore déposé de sauvegarde dans le coffre interne $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.SAF_FOLDER -> "Aucune application n'a encore déposé de sauvegarde dans votre dossier externe $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.NEXTCLOUD -> "Aucune sauvegarde trouvée sur Nextcloud sous $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.OWNCLOUD -> "Aucune sauvegarde trouvée sur ownCloud sous $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.SMB -> "Aucune sauvegarde trouvée sur le partage SMB sous $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.NFS -> "Aucune sauvegarde trouvée sur l'export NFS sous $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.S3_COMPATIBLE -> "Aucun objet n'a encore été envoyé dans votre bucket S3 sous $rootFolder/${state.vaultUser}/android/."
+                                    StorageMode.WEBDAV -> "Aucune application n'a encore synchronisé de sauvegarde dans $rootFolder/${state.vaultUser}/android/."
                                 },
                                 buttonLabel = "Actualiser",
                                 onAction = { viewModel.refresh() },
@@ -266,6 +326,13 @@ fun VaultExplorerScreen(
                                         expanded = expanded,
                                         onToggleExpand = {
                                             expandedApps[group.packageId] = !expanded
+                                        },
+                                        onSendFile = { file ->
+                                            viewModel.sendRemoteBackup(
+                                                packageId = group.packageId,
+                                                systemName = group.systemName,
+                                                fileName = file.name,
+                                            )
                                         },
                                         onExportFile = { file ->
                                             pendingExport = PendingExportTarget(
@@ -300,6 +367,10 @@ fun VaultExplorerScreen(
                 val storageLabel = when (settings.storageMode) {
                     StorageMode.LOCAL -> "du stockage interne privé"
                     StorageMode.SAF_FOLDER -> "du dossier externe sélectionné"
+                    StorageMode.NEXTCLOUD -> "du serveur Nextcloud"
+                    StorageMode.OWNCLOUD -> "du serveur ownCloud"
+                    StorageMode.SMB -> "du partage SMB"
+                    StorageMode.NFS -> "de l'export NFS"
                     StorageMode.S3_COMPATIBLE -> "du bucket S3"
                     StorageMode.WEBDAV -> "du serveur WebDAV"
                 }
@@ -340,6 +411,7 @@ private fun RemoteAppGroupCard(
     group: RemoteAppGroup,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
+    onSendFile: (WebDavResource) -> Unit,
     onExportFile: (WebDavResource) -> Unit,
     onDeleteFile: (WebDavResource) -> Unit,
 ) {
@@ -415,6 +487,7 @@ private fun RemoteAppGroupCard(
                             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                             RemoteFileRow(
                                 file = file,
+                                onSend = { onSendFile(file) },
                                 onExport = { onExportFile(file) },
                                 onDelete = { onDeleteFile(file) },
                             )
@@ -429,6 +502,7 @@ private fun RemoteAppGroupCard(
 @Composable
 private fun RemoteFileRow(
     file: WebDavResource,
+    onSend: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -439,14 +513,13 @@ private fun RemoteFileRow(
         file.lastModified ?: "Date inconnue"
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = file.name,
                 style = MaterialTheme.typography.labelSmall,
@@ -461,29 +534,53 @@ private fun RemoteFileRow(
             )
         }
 
-        OutlinedButton(
-            onClick = onExport,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            modifier = Modifier.minimumInteractiveComponentSize(),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Download,
-                contentDescription = "Exporter localement",
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Exporter")
-        }
+            OutlinedButton(
+                onClick = onSend,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("explorer_send_button_${file.name}"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Share,
+                    contentDescription = "Envoyer la sauvegarde",
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Envoyer")
+            }
 
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier.minimumInteractiveComponentSize(),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.DeleteOutline,
-                contentDescription = "Supprimer du serveur",
-                tint = MaterialTheme.colorScheme.error,
-            )
+            OutlinedButton(
+                onClick = onExport,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = "Exporter localement",
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Exporter")
+            }
+
+            Spacer(modifier = Modifier.weight(1f))
+
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Supprimer du serveur",
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            }
         }
     }
 }

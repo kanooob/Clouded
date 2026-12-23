@@ -1,7 +1,9 @@
 package com.example.data.remote
 
 import android.util.Xml
+import com.example.data.prefs.ResolvedWebDavConfig
 import com.example.data.prefs.VaultSettings
+import com.example.domain.BackupPathSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Authenticator
@@ -46,12 +48,12 @@ class WebDavClient {
         .followRedirects(false)
         .build()
 
-    private fun clientFor(settings: VaultSettings): OkHttpClient {
-        if (settings.username.isBlank() && settings.password.isBlank()) {
+    private fun clientFor(config: ResolvedWebDavConfig): OkHttpClient {
+        if (config.username.isBlank() && config.password.isBlank()) {
             return baseClient
         }
         return baseClient.newBuilder()
-            .authenticator(WebDavAuthenticator(settings.username, settings.password))
+            .authenticator(WebDavAuthenticator(config.username, config.password))
             .build()
     }
 
@@ -65,6 +67,9 @@ class WebDavClient {
             ?: throw IllegalArgumentException("URL WebDAV invalide : $baseUrl")
         val builder = baseHttp.newBuilder()
         cleanRel.split('/').filter { it.isNotEmpty() }.forEach { segment ->
+            if (segment == ".." || segment.contains('\\') || segment.contains('\u0000')) {
+                throw SecurityException("Segment de chemin invalide : $segment")
+            }
             builder.addPathSegment(segment)
         }
         if (isDirectory) {
@@ -73,20 +78,22 @@ class WebDavClient {
         return builder.build().toString()
     }
 
-    private fun validateSettings(settings: VaultSettings) {
-        val url = settings.webDavUrl.trim()
+    private fun validateAndResolve(settings: VaultSettings): ResolvedWebDavConfig {
+        val config = settings.resolvedWebDavConfig()
+        val url = config.url.trim()
         val parsed = url.toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("URL WebDAV invalide ou non configurée.")
+            ?: throw IllegalArgumentException("URL ${settings.storageMode.shortLabel} invalide ou non configurée.")
         if (parsed.scheme != "http" && parsed.scheme != "https") {
             throw IllegalArgumentException("Seuls les protocoles HTTP et HTTPS sont supportés.")
         }
+        return config
     }
 
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
-            val client = clientFor(settings)
-            val rootUrl = buildEndpointUrl(settings.webDavUrl, "", isDirectory = true)
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val rootUrl = buildEndpointUrl(config.url, "", isDirectory = true)
             val propfindRequest = Request.Builder()
                 .url(rootUrl)
                 .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
@@ -95,12 +102,13 @@ class WebDavClient {
 
             client.newCall(propfindRequest).execute().use { response ->
                 if (!response.isSuccessful && response.code != 207) {
-                    throw IOException("Échec de connexion (${response.code} ${response.message})")
+                    throw IOException("Échec de connexion ${settings.storageMode.shortLabel} (${response.code} ${response.message})")
                 }
             }
 
-            ensureDirectoryHierarchyInternal(client, settings.webDavUrl, listOf("backup"))
-            "Connexion réussie et dossier racine backup/ vérifié."
+            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
+            ensureDirectoryHierarchyInternal(client, config.url, folderSegments)
+            "Connexion ${settings.storageMode.shortLabel} réussie · dossier ${settings.effectiveBackupFolder}/ vérifié."
         }
     }
 
@@ -109,9 +117,9 @@ class WebDavClient {
         segments: List<String>,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
-            val client = clientFor(settings)
-            ensureDirectoryHierarchyInternal(client, settings.webDavUrl, segments)
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            ensureDirectoryHierarchyInternal(client, config.url, segments)
         }
     }
 
@@ -147,12 +155,12 @@ class WebDavClient {
         localFile: File,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
+            val config = validateAndResolve(settings)
             if (!localFile.exists() || !localFile.isFile) {
                 throw IOException("Fichier local introuvable : ${localFile.name}")
             }
-            val client = clientFor(settings)
-            val targetUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val client = clientFor(config)
+            val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val streamingBody = StreamingFileRequestBody(localFile, OCTET_STREAM_MEDIA_TYPE)
             val putRequest = Request.Builder()
                 .url(targetUrl)
@@ -172,9 +180,9 @@ class WebDavClient {
         remoteRelativeDir: String,
     ): Result<List<WebDavResource>> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
-            val client = clientFor(settings)
-            val dirUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativeDir, isDirectory = true)
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val dirUrl = buildEndpointUrl(config.url, remoteRelativeDir, isDirectory = true)
             val propfindRequest = Request.Builder()
                 .url(dirUrl)
                 .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
@@ -196,17 +204,28 @@ class WebDavClient {
         }
     }
 
+    suspend fun listSubdirectories(
+        settings: VaultSettings,
+        remoteRelativeDir: String,
+    ): Result<List<String>> = listDirectory(settings, remoteRelativeDir).map { resources ->
+        resources
+            .filter { it.isDirectory && it.name.isNotBlank() && it.name != "." && it.name != ".." }
+            .map { it.name }
+            .distinct()
+            .sortedBy { it.lowercase() }
+    }
+
     suspend fun downloadFile(
         settings: VaultSettings,
         remoteRelativePath: String,
         destinationFile: File,
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
+            val config = validateAndResolve(settings)
             destinationFile.parentFile?.mkdirs()
             val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
-            val client = clientFor(settings)
-            val fileUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val client = clientFor(config)
+            val fileUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(fileUrl)
                 .get()
@@ -217,7 +236,7 @@ class WebDavClient {
                 if (!response.isSuccessful) {
                     throw IOException("Échec GET (${response.code} ${response.message})")
                 }
-                val body = response.body ?: throw IOException("Réponse vide du serveur WebDAV")
+                val body = response.body ?: throw IOException("Réponse vide du serveur ${settings.storageMode.shortLabel}")
                 body.byteStream().use { input ->
                     tempFile.outputStream().use { output ->
                         val buffer = ByteArray(STREAM_BUFFER_BYTES)
@@ -249,9 +268,9 @@ class WebDavClient {
         outputStream: OutputStream,
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
-            val client = clientFor(settings)
-            val fileUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val fileUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(fileUrl)
                 .get()
@@ -262,7 +281,7 @@ class WebDavClient {
                 if (!response.isSuccessful) {
                     throw IOException("Échec GET (${response.code} ${response.message})")
                 }
-                val body = response.body ?: throw IOException("Réponse vide du serveur WebDAV")
+                val body = response.body ?: throw IOException("Réponse vide du serveur ${settings.storageMode.shortLabel}")
                 body.byteStream().use { input ->
                     val buffer = ByteArray(STREAM_BUFFER_BYTES)
                     while (true) {
@@ -283,9 +302,9 @@ class WebDavClient {
         remoteRelativePath: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            validateSettings(settings)
-            val client = clientFor(settings)
-            val targetUrl = buildEndpointUrl(settings.webDavUrl, remoteRelativePath, isDirectory = false)
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(targetUrl)
                 .delete()

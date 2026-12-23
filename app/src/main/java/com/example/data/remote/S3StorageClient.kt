@@ -109,7 +109,7 @@ class S3StorageClient {
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
-            val prefix = objectKeyFor(settings, "backup")
+            val prefix = objectKeyFor(settings, settings.effectiveBackupFolder)
             val url = buildObjectUrl(
                 settings = settings,
                 baseEndpoint = baseEndpoint,
@@ -202,6 +202,13 @@ class S3StorageClient {
                 parseListObjectsXml(xml, fullPrefix)
             }
         }
+    }
+
+    suspend fun listSubdirectories(
+        settings: VaultSettings,
+        relativePrefix: String,
+    ): Result<List<String>> = listObjects(settings, relativePrefix, delimiter = "/").map { result ->
+        result.folders.filter { it.isNotBlank() }.distinct().sortedBy { it.lowercase() }
     }
 
     suspend fun downloadFile(

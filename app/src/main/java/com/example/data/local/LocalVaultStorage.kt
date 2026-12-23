@@ -39,22 +39,26 @@ class LocalVaultStorage(
 
     suspend fun verifyStorage(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
             if (settings.storageMode == StorageMode.SAF_FOLDER) {
                 val treeUri = parseTreeUri(settings)
                     ?: throw IOException("Aucun dossier externe n'a encore été sélectionné.")
-                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                val backupDocId = ensureTreeDirectory(treeUri, rootDocId, BackupPathSpec.ROOT_FOLDER)
-                if (backupDocId == null) {
-                    throw IOException("Impossible d'accéder ou de créer le dossier backup/ dans le répertoire choisi.")
+                var currentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                for (segment in folderSegments) {
+                    currentDocId = ensureTreeDirectory(treeUri, currentDocId, segment)
+                        ?: throw IOException("Impossible d'accéder ou de créer le dossier ${settings.effectiveBackupFolder}/ dans le répertoire choisi.")
                 }
-                "Dossier externe prêt (${getDisplayLocation(settings)})."
+                "Dossier externe prêt (${getDisplayLocation(settings)} · ${settings.effectiveBackupFolder}/)."
             } else {
-                val backupDir = File(internalVaultRoot(), BackupPathSpec.ROOT_FOLDER).apply { mkdirs() }
+                val backupDir = resolveConfinedFile(
+                    internalVaultRoot(),
+                    folderSegments.joinToString("/"),
+                ).apply { mkdirs() }
                 if (!backupDir.exists() || !backupDir.canWrite()) {
                     throw IOException("Impossible d'écrire dans le stockage interne de Clouded.")
                 }
                 val usableMb = backupDir.usableSpace / (1024L * 1024L)
-                "Stockage interne prêt · $usableMb Mo disponibles."
+                "Stockage interne prêt (${settings.effectiveBackupFolder}/) · $usableMb Mo disponibles."
             }
         }
     }
@@ -72,7 +76,12 @@ class LocalVaultStorage(
             if (!sourceFile.exists() || !sourceFile.isFile) {
                 throw IOException("Fichier source introuvable : ${sourceFile.name}")
             }
-            val segments = BackupPathSpec.buildRemoteFolderSegments(vaultUser, systemName, packageId)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
                 saveToTree(treeUri, segments, fileName, sourceFile)
@@ -90,9 +99,10 @@ class LocalVaultStorage(
         runCatching {
             val safeUser = BackupPathSpec.sanitizeUser(vaultUser)
             val safeSystem = BackupPathSpec.sanitizeSystem(systemName)
+            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
-                val segments = listOf(BackupPathSpec.ROOT_FOLDER, safeUser, safeSystem)
+                val segments = folderSegments + listOf(safeUser, safeSystem)
                 val systemDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching emptyList()
                 listTreeChildren(treeUri, systemDocId)
                     .filter { it.isDirectory }
@@ -101,7 +111,7 @@ class LocalVaultStorage(
                 val root = internalVaultRoot()
                 val systemDir = resolveConfinedFile(
                     root,
-                    "${BackupPathSpec.ROOT_FOLDER}/$safeUser/$safeSystem",
+                    (folderSegments + listOf(safeUser, safeSystem)).joinToString("/"),
                 )
                 if (!systemDir.exists() || !systemDir.isDirectory) return@runCatching emptyList()
                 systemDir.listFiles()
@@ -119,7 +129,12 @@ class LocalVaultStorage(
         packageId: String,
     ): Result<List<WebDavResource>> = withContext(Dispatchers.IO) {
         runCatching {
-            val segments = BackupPathSpec.buildRemoteFolderSegments(vaultUser, systemName, packageId)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching emptyList()
@@ -172,7 +187,12 @@ class LocalVaultStorage(
             require(BackupPathSpec.isSafeFileName(fileName)) { "Nom de fichier demandé invalide." }
             destinationFile.parentFile?.mkdirs()
             val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
-            val segments = BackupPathSpec.buildRemoteFolderSegments(vaultUser, systemName, packageId)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
             val treeUri = parseTreeUri(settings)
             val copiedBytes = if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments)
@@ -222,7 +242,12 @@ class LocalVaultStorage(
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             require(BackupPathSpec.isSafeFileName(fileName)) { "Nom de fichier invalide." }
-            val segments = BackupPathSpec.buildRemoteFolderSegments(vaultUser, systemName, packageId)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments)
@@ -258,7 +283,12 @@ class LocalVaultStorage(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             require(BackupPathSpec.isSafeFileName(fileName)) { "Nom de fichier invalide." }
-            val segments = BackupPathSpec.buildRemoteFolderSegments(vaultUser, systemName, packageId)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching

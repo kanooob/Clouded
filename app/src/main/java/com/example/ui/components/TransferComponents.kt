@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
@@ -87,7 +89,11 @@ import com.example.ui.viewmodel.LinkedAppSummary
 fun storageModeIcon(mode: StorageMode): ImageVector = when (mode) {
     StorageMode.LOCAL -> Icons.Rounded.PhoneAndroid
     StorageMode.SAF_FOLDER -> Icons.Rounded.FolderOpen
+    StorageMode.NEXTCLOUD -> Icons.Rounded.CloudQueue
+    StorageMode.OWNCLOUD -> Icons.Rounded.Cloud
     StorageMode.WEBDAV -> Icons.Rounded.Dns
+    StorageMode.SMB -> Icons.Rounded.Storage
+    StorageMode.NFS -> Icons.Rounded.Dns
     StorageMode.S3_COMPATIBLE -> Icons.Rounded.CloudQueue
 }
 
@@ -491,6 +497,7 @@ fun TransferRecordCard(
     onRetry: () -> Unit,
     onDelete: () -> Unit,
     onMessage: (String) -> Unit,
+    onSend: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val statusColors = LocalVaultStatusColors.current
@@ -637,6 +644,21 @@ fun TransferRecordCard(
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onSend != null) {
+                        IconButton(
+                            onClick = onSend,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("send_transfer_${record.id}"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = "Envoyer la sauvegarde",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                     Icon(
                         imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                         contentDescription = if (expanded) "Masquer les détails" else "Afficher les détails",

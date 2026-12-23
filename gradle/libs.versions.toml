@@ -42,6 +42,8 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 workRuntimeKtx = "2.10.0"
 kotlinxSerializationJson = "1.8.0"
+smbj = "0.15.0"
+nfsClient = "1.1.0"
 
 
 [libraries]
@@ -99,6 +101,8 @@ androidx-credentials-play-services = { group = "androidx.credentials", name = "c
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntimeKtx" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
+nfs-client = { group = "com.emc.ecs", name = "nfs-client", version.ref = "nfsClient" }
 
 
 [plugins]

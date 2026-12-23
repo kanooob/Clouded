@@ -9,6 +9,7 @@ import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupRecord
 import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
+import com.example.domain.BackupPathSpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val backupRepo = container.backupRepository
     private val localVaultStorage = container.localVaultStorage
     private val webDavClient = container.webDavClient
+    private val smbStorageClient = container.smbStorageClient
+    private val nfsStorageClient = container.nfsStorageClient
     private val s3StorageClient = container.s3StorageClient
 
     private val _draftSettings = MutableStateFlow(settingsRepo.currentSettings())
@@ -57,6 +60,19 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun updateVaultUser(value: String) {
         _draftSettings.value = _draftSettings.value.copy(vaultUser = value)
+    }
+
+    fun updateBackupFolder(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(backupFolder = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun applyBackupFolder(value: String) {
+        val sanitized = BackupPathSpec.sanitizeBackupFolder(value)
+        val updated = _draftSettings.value.copy(backupFolder = sanitized)
+        _draftSettings.value = updated
+        settingsRepo.updateSettings(updated)
+        _savedConfirmation.value = "Dossier de sauvegarde : $sanitized/"
     }
 
     fun updateStorageMode(mode: StorageMode) {
@@ -98,6 +114,89 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun updatePassword(value: String) {
         _draftSettings.value = _draftSettings.value.copy(password = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNextcloudUrl(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(nextcloudUrl = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNextcloudUsername(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(nextcloudUsername = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNextcloudPassword(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(nextcloudPassword = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateOwncloudUrl(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(owncloudUrl = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateOwncloudUsername(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(owncloudUsername = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateOwncloudPassword(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(owncloudPassword = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateSmbHost(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(smbHost = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateSmbPort(value: String) {
+        val port = value.filter { it.isDigit() }.toIntOrNull() ?: 445
+        _draftSettings.value = _draftSettings.value.copy(smbPort = port)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateSmbShare(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(smbShare = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateSmbDomain(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(smbDomain = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateSmbUsername(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(smbUsername = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateSmbPassword(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(smbPassword = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNfsHost(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(nfsHost = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNfsExport(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(nfsExport = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNfsUid(value: String) {
+        val uid = value.filter { it.isDigit() }.toIntOrNull() ?: 0
+        _draftSettings.value = _draftSettings.value.copy(nfsUid = uid)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateNfsGid(value: String) {
+        val gid = value.filter { it.isDigit() }.toIntOrNull() ?: 0
+        _draftSettings.value = _draftSettings.value.copy(nfsGid = gid)
         _connectionTest.value = ConnectionTestState.Idle
     }
 
@@ -179,6 +278,18 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _savedConfirmation.value = "Configuration chiffrée enregistrée."
     }
 
+    suspend fun listRemoteSubdirectories(path: String): Result<List<String>> {
+        settingsRepo.updateSettings(_draftSettings.value)
+        val saved = settingsRepo.currentSettings()
+        return backupRepo.listRemoteSubdirectories(saved, path)
+    }
+
+    suspend fun createRemoteDirectory(path: String): Result<Unit> {
+        settingsRepo.updateSettings(_draftSettings.value)
+        val saved = settingsRepo.currentSettings()
+        return backupRepo.createRemoteDirectory(saved, path)
+    }
+
     fun testConnection() {
         val current = _draftSettings.value
         settingsRepo.updateSettings(current)
@@ -189,7 +300,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val saved = settingsRepo.currentSettings()
             val result = when (saved.storageMode) {
                 StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.verifyStorage(saved)
-                StorageMode.WEBDAV -> webDavClient.testConnection(saved)
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.testConnection(saved)
+                StorageMode.SMB -> smbStorageClient.testConnection(saved)
+                StorageMode.NFS -> nfsStorageClient.testConnection(saved)
                 StorageMode.S3_COMPATIBLE -> s3StorageClient.testConnection(saved)
             }
             _connectionTest.value = if (result.isSuccess) {

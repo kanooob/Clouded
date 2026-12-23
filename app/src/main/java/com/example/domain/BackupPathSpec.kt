@@ -88,13 +88,37 @@ object BackupPathSpec {
         return "$timestampSeconds-$normalizedApp.$normalizedExt"
     }
 
+    private val FOLDER_SEGMENT_REGEX = Regex("[^a-zA-Z0-9._-]")
+
+    fun sanitizeBackupFolder(raw: String?): String {
+        val segments = backupFolderSegments(raw)
+        return segments.joinToString("/").ifBlank { ROOT_FOLDER }
+    }
+
+    fun backupFolderSegments(raw: String?): List<String> {
+        val normalized = raw.orEmpty()
+            .replace('\\', '/')
+            .trim()
+            .trim('/')
+        if (normalized.isEmpty()) return listOf(ROOT_FOLDER)
+        val cleaned = normalized.split('/')
+            .map { seg ->
+                seg.trim()
+                    .replace('\u0000', ' ')
+                    .replace(FOLDER_SEGMENT_REGEX, "_")
+                    .trim('.')
+            }
+            .filter { it.isNotEmpty() && it != "." && it != ".." && !it.contains("..") }
+        return cleaned.ifEmpty { listOf(ROOT_FOLDER) }
+    }
+
     fun buildRemoteFolderSegments(
         vaultUser: String?,
         system: String?,
         packageId: String,
+        rootFolder: String = ROOT_FOLDER,
     ): List<String> {
-        return listOf(
-            ROOT_FOLDER,
+        return backupFolderSegments(rootFolder) + listOf(
             sanitizeUser(vaultUser),
             sanitizeSystem(system),
             sanitizePackageId(packageId),
@@ -105,14 +129,28 @@ object BackupPathSpec {
         vaultUser: String?,
         system: String?,
         packageId: String,
-    ): String = buildRemoteFolderSegments(vaultUser, system, packageId).joinToString("/")
+        rootFolder: String = ROOT_FOLDER,
+    ): String = buildRemoteFolderSegments(vaultUser, system, packageId, rootFolder).joinToString("/")
 
     fun buildRemoteFilePath(
         vaultUser: String?,
         system: String?,
         packageId: String,
         fileName: String,
-    ): String = "${buildRemoteFolderPath(vaultUser, system, packageId)}/$fileName"
+        rootFolder: String = ROOT_FOLDER,
+    ): String = "${buildRemoteFolderPath(vaultUser, system, packageId, rootFolder)}/$fileName"
+
+    fun buildSystemFolderPath(
+        vaultUser: String?,
+        system: String?,
+        rootFolder: String = ROOT_FOLDER,
+    ): String = (backupFolderSegments(rootFolder) + listOf(sanitizeUser(vaultUser), sanitizeSystem(system))).joinToString("/")
+
+    fun extractParentFolderSegments(remotePath: String): List<String> {
+        val normalized = remotePath.replace('\\', '/').trim('/')
+        val parts = normalized.split('/').filter { it.isNotEmpty() && it != "." && it != ".." }
+        return if (parts.size > 1) parts.dropLast(1) else emptyList()
+    }
 
     fun isSafeFileName(fileName: String?): Boolean {
         if (fileName.isNullOrBlank()) return false

@@ -17,8 +17,8 @@ android {
     applicationId = "fr.galaxie.clouded"
     minSdk = 24
     targetSdk = 36
-    versionCode = 30100
-    versionName = "3.1.0"
+    versionCode = 30200
+    versionName = "3.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -68,6 +68,18 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    resources {
+      excludes += "META-INF/DEPENDENCIES"
+      excludes += "META-INF/LICENSE"
+      excludes += "META-INF/LICENSE.txt"
+      excludes += "META-INF/NOTICE"
+      excludes += "META-INF/NOTICE.txt"
+      excludes += "META-INF/INDEX.LIST"
+      excludes += "META-INF/*.kotlin_module"
+      pickFirsts += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+    }
   }
 }
 
@@ -119,6 +131,8 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.smbj)
+  implementation(libs.nfs.client)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
