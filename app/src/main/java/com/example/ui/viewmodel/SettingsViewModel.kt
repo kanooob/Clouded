@@ -24,6 +24,13 @@ sealed interface ConnectionTestState {
     data class Error(val message: String) : ConnectionTestState
 }
 
+data class RenameVaultUserPrompt(
+    val oldUser: String,
+    val newUser: String,
+    val backupFolder: String,
+    val saveAllSettingsAfter: Boolean = false,
+)
+
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val container = (application as CloudedApplication).container
@@ -37,6 +44,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val _draftSettings = MutableStateFlow(settingsRepo.currentSettings())
     val draftSettings: StateFlow<VaultSettings> = _draftSettings.asStateFlow()
+
+    private val _savedVaultUser = MutableStateFlow(settingsRepo.currentSettings().vaultUser)
+    val savedVaultUser: StateFlow<String> = _savedVaultUser.asStateFlow()
+
+    private val _pendingRenamePrompt = MutableStateFlow<RenameVaultUserPrompt?>(null)
+    val pendingRenamePrompt: StateFlow<RenameVaultUserPrompt?> = _pendingRenamePrompt.asStateFlow()
+
+    private val _isRenamingFolder = MutableStateFlow(false)
+    val isRenamingFolder: StateFlow<Boolean> = _isRenamingFolder.asStateFlow()
 
     private val _connectionTest = MutableStateFlow<ConnectionTestState>(ConnectionTestState.Idle)
     val connectionTest: StateFlow<ConnectionTestState> = _connectionTest.asStateFlow()
@@ -58,8 +74,97 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             initialValue = emptyList(),
         )
 
+    private fun persistKeepingSavedVaultUser(updatedDraft: VaultSettings) {
+        _draftSettings.value = updatedDraft
+        settingsRepo.updateSettings(updatedDraft.copy(vaultUser = _savedVaultUser.value))
+    }
+
     fun updateVaultUser(value: String) {
         _draftSettings.value = _draftSettings.value.copy(vaultUser = value)
+    }
+
+    fun revertVaultUser() {
+        _draftSettings.value = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
+    }
+
+    fun requestApplyVaultUser(saveAllSettingsAfter: Boolean = false) {
+        val oldUser = BackupPathSpec.sanitizeUser(_savedVaultUser.value)
+        val newUser = BackupPathSpec.sanitizeUser(_draftSettings.value.vaultUser)
+        if (oldUser == newUser) {
+            val cleaned = _draftSettings.value.copy(vaultUser = newUser)
+            _draftSettings.value = cleaned
+            if (saveAllSettingsAfter) {
+                settingsRepo.updateSettings(cleaned)
+                _draftSettings.value = settingsRepo.currentSettings()
+                _savedVaultUser.value = settingsRepo.currentSettings().vaultUser
+                _savedConfirmation.value = "Configuration chiffrée enregistrée."
+            } else {
+                settingsRepo.updateSettings(settingsRepo.currentSettings().copy(vaultUser = newUser))
+                _savedVaultUser.value = newUser
+                _savedConfirmation.value = "Nom d'utilisateur : @$newUser"
+            }
+            return
+        }
+        val activeBackupFolder = settingsRepo.currentSettings().effectiveBackupFolder
+        _pendingRenamePrompt.value = RenameVaultUserPrompt(
+            oldUser = oldUser,
+            newUser = newUser,
+            backupFolder = activeBackupFolder,
+            saveAllSettingsAfter = saveAllSettingsAfter,
+        )
+    }
+
+    fun confirmRenameVaultUserFolder() {
+        val prompt = _pendingRenamePrompt.value ?: return
+        if (_isRenamingFolder.value) return
+        viewModelScope.launch {
+            _isRenamingFolder.value = true
+            val currentSaved = settingsRepo.currentSettings()
+            val result = backupRepo.renameUserBackupFolder(
+                settings = currentSaved,
+                oldVaultUser = prompt.oldUser,
+                newVaultUser = prompt.newUser,
+            )
+            _isRenamingFolder.value = false
+            _pendingRenamePrompt.value = null
+            if (result.isSuccess) {
+                if (prompt.saveAllSettingsAfter) {
+                    val toSave = _draftSettings.value.copy(vaultUser = prompt.newUser)
+                    settingsRepo.updateSettings(toSave)
+                }
+                val refreshed = settingsRepo.currentSettings()
+                _savedVaultUser.value = refreshed.vaultUser
+                _draftSettings.value = refreshed
+                _savedConfirmation.value = result.getOrThrow()
+            } else {
+                _savedConfirmation.value = result.exceptionOrNull()?.message
+                    ?: "Impossible de renommer le dossier de sauvegarde."
+            }
+        }
+    }
+
+    fun confirmVaultUserWithoutRename() {
+        val prompt = _pendingRenamePrompt.value ?: return
+        _pendingRenamePrompt.value = null
+        val updated = if (prompt.saveAllSettingsAfter) {
+            _draftSettings.value.copy(vaultUser = prompt.newUser)
+        } else {
+            settingsRepo.currentSettings().copy(vaultUser = prompt.newUser)
+        }
+        settingsRepo.updateSettings(updated)
+        val refreshed = settingsRepo.currentSettings()
+        _savedVaultUser.value = refreshed.vaultUser
+        _draftSettings.value = _draftSettings.value.copy(vaultUser = refreshed.vaultUser)
+        _savedConfirmation.value = if (prompt.saveAllSettingsAfter) {
+            "Configuration enregistrée (@${refreshed.vaultUser}, ancien dossier conservé)."
+        } else {
+            "Nom d'utilisateur changé vers @${refreshed.vaultUser} (ancien dossier conservé)."
+        }
+    }
+
+    fun cancelVaultUserRename() {
+        if (_isRenamingFolder.value) return
+        _pendingRenamePrompt.value = null
     }
 
     fun updateBackupFolder(value: String) {
@@ -69,28 +174,24 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun applyBackupFolder(value: String) {
         val sanitized = BackupPathSpec.sanitizeBackupFolder(value)
-        val updated = _draftSettings.value.copy(backupFolder = sanitized)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(backupFolder = sanitized))
         _savedConfirmation.value = "Dossier de sauvegarde : $sanitized/"
     }
 
     fun updateStorageMode(mode: StorageMode) {
-        val updated = _draftSettings.value.copy(storageMode = mode)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(storageMode = mode))
         _connectionTest.value = ConnectionTestState.Idle
         _savedConfirmation.value = "Mode activé : ${mode.displayName}."
     }
 
     fun updateLocalTreeUri(uriString: String) {
         val targetMode = if (uriString.isBlank()) StorageMode.LOCAL else StorageMode.SAF_FOLDER
-        val updated = _draftSettings.value.copy(
-            storageMode = targetMode,
-            localTreeUri = uriString,
+        persistKeepingSavedVaultUser(
+            _draftSettings.value.copy(
+                storageMode = targetMode,
+                localTreeUri = uriString,
+            ),
         )
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
         _connectionTest.value = ConnectionTestState.Idle
         _savedConfirmation.value = if (uriString.isBlank()) {
             "Retour au stockage interne privé de Clouded."
@@ -236,29 +337,21 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateAutoApprove(enabled: Boolean) {
-        val updated = _draftSettings.value.copy(autoApproveNewApps = enabled)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(autoApproveNewApps = enabled))
     }
 
     fun updateWifiOnly(wifiOnly: Boolean) {
-        val updated = _draftSettings.value.copy(wifiOnly = wifiOnly)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(wifiOnly = wifiOnly))
     }
 
     fun updateDefaultScheduleFrequency(frequency: com.example.data.local.BackupScheduleFrequency) {
-        val updated = _draftSettings.value.copy(defaultScheduleFrequency = frequency)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(defaultScheduleFrequency = frequency))
         _savedConfirmation.value = "Fréquence par défaut : ${frequency.label}."
     }
 
     fun updateMaxBackupsPerApp(count: Int) {
         val clamped = count.coerceIn(0, 1000)
-        val updated = _draftSettings.value.copy(maxBackupsPerApp = clamped)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(maxBackupsPerApp = clamped))
         _savedConfirmation.value = if (clamped == 0) {
             "Conservation illimitée des sauvegardes."
         } else {
@@ -267,33 +360,44 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun reopenOnboarding() {
-        val updated = _draftSettings.value.copy(onboardingCompleted = false)
-        _draftSettings.value = updated
-        settingsRepo.updateSettings(updated)
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(onboardingCompleted = false))
     }
 
     fun saveSettings() {
-        settingsRepo.updateSettings(_draftSettings.value)
-        _draftSettings.value = settingsRepo.currentSettings()
+        val oldUser = BackupPathSpec.sanitizeUser(_savedVaultUser.value)
+        val newUser = BackupPathSpec.sanitizeUser(_draftSettings.value.vaultUser)
+        if (oldUser != newUser) {
+            requestApplyVaultUser(saveAllSettingsAfter = true)
+            return
+        }
+        val toSave = _draftSettings.value.copy(vaultUser = newUser)
+        settingsRepo.updateSettings(toSave)
+        val refreshed = settingsRepo.currentSettings()
+        _draftSettings.value = refreshed
+        _savedVaultUser.value = refreshed.vaultUser
         _savedConfirmation.value = "Configuration chiffrée enregistrée."
     }
 
     suspend fun listRemoteSubdirectories(path: String): Result<List<String>> {
-        settingsRepo.updateSettings(_draftSettings.value)
+        val safeDraft = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
+        settingsRepo.updateSettings(safeDraft)
         val saved = settingsRepo.currentSettings()
         return backupRepo.listRemoteSubdirectories(saved, path)
     }
 
     suspend fun createRemoteDirectory(path: String): Result<Unit> {
-        settingsRepo.updateSettings(_draftSettings.value)
+        val safeDraft = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
+        settingsRepo.updateSettings(safeDraft)
         val saved = settingsRepo.currentSettings()
         return backupRepo.createRemoteDirectory(saved, path)
     }
 
     fun testConnection() {
-        val current = _draftSettings.value
-        settingsRepo.updateSettings(current)
-        _draftSettings.value = settingsRepo.currentSettings()
+        val safeDraft = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
+        settingsRepo.updateSettings(safeDraft)
+        _draftSettings.value = _draftSettings.value.copy(
+            backupFolder = settingsRepo.currentSettings().backupFolder,
+        )
 
         viewModelScope.launch {
             _connectionTest.value = ConnectionTestState.Testing

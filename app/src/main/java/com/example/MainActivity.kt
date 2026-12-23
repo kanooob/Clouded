@@ -41,6 +41,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ui.screens.AppPermissionsScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TransfersScreen
@@ -60,6 +61,9 @@ object ExplorerRoute
 
 @Serializable
 object SettingsRoute
+
+@Serializable
+object AppPermissionsRoute
 
 private data class NavTab(
     val route: Any,
@@ -139,11 +143,13 @@ fun CloudedAppShell(useNavRail: Boolean) {
         }
     }
 
+    val isTopLevelTab = navTabs.any { currentDestination?.hasRoute(it.route::class) == true }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets.safeDrawing,
         bottomBar = {
-            if (!useNavRail) {
+            if (!useNavRail && isTopLevelTab) {
                 NavigationBar {
                     navTabs.forEach { tab ->
                         val selected = currentDestination?.hasRoute(tab.route::class) == true
@@ -169,7 +175,7 @@ fun CloudedAppShell(useNavRail: Boolean) {
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (useNavRail) {
+            if (useNavRail && isTopLevelTab) {
                 NavigationRail {
                     navTabs.forEach { tab ->
                         val selected = currentDestination?.hasRoute(tab.route::class) == true
@@ -210,7 +216,24 @@ fun CloudedAppShell(useNavRail: Boolean) {
                 }
                 composable<SettingsRoute> {
                     val vm: SettingsViewModel = viewModel()
-                    SettingsScreen(viewModel = vm)
+                    SettingsScreen(
+                        viewModel = vm,
+                        onOpenAppPermissions = {
+                            navController.navigate(AppPermissionsRoute) {
+                                launchSingleTop = true
+                            }
+                        },
+                    )
+                }
+                composable<AppPermissionsRoute> { entry ->
+                    val settingsEntry = remember(entry) {
+                        navController.getBackStackEntry<SettingsRoute>()
+                    }
+                    val vm: SettingsViewModel = viewModel(settingsEntry)
+                    AppPermissionsScreen(
+                        viewModel = vm,
+                        onNavigateBack = { navController.popBackStack() },
+                    )
                 }
             }
         }

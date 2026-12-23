@@ -27,8 +27,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoDelete
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudQueue
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -71,6 +74,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -85,9 +89,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
@@ -118,9 +124,13 @@ private val settingsRetentionChoices = listOf(3, 5, 10, 20, 50, 0)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    onOpenAppPermissions: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val draft by viewModel.draftSettings.collectAsStateWithLifecycle()
+    val savedVaultUser by viewModel.savedVaultUser.collectAsStateWithLifecycle()
+    val pendingRenamePrompt by viewModel.pendingRenamePrompt.collectAsStateWithLifecycle()
+    val isRenamingFolder by viewModel.isRenamingFolder.collectAsStateWithLifecycle()
     val testState by viewModel.connectionTest.collectAsStateWithLifecycle()
     val savedConfirmation by viewModel.savedConfirmation.collectAsStateWithLifecycle()
     val appPolicies by viewModel.appPolicies.collectAsStateWithLifecycle()
@@ -210,16 +220,72 @@ fun SettingsScreen(
                         icon = Icons.Rounded.Person,
                         title = "Profil & dossier de sauvegarde",
                     ) {
+                        val sanitizedSavedUser = BackupPathSpec.sanitizeUser(savedVaultUser)
+                        val sanitizedDraftUser = BackupPathSpec.sanitizeUser(draft.vaultUser)
+                        val hasPendingUserChange = sanitizedDraftUser != sanitizedSavedUser
+
                         OutlinedTextField(
                             value = draft.vaultUser,
                             onValueChange = viewModel::updateVaultUser,
                             label = { Text("Nom [utilisateur]") },
                             placeholder = { Text("default") },
                             singleLine = true,
+                            enabled = !isRenamingFolder,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    if (hasPendingUserChange) {
+                                        viewModel.requestApplyVaultUser()
+                                    }
+                                },
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("settings_vault_user_input"),
                         )
+                        if (hasPendingUserChange) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "Changement : @$sanitizedSavedUser → @$sanitizedDraftUser",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = viewModel::revertVaultUser,
+                                            enabled = !isRenamingFolder,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("settings_revert_vault_user_button"),
+                                        ) {
+                                            Text("Annuler")
+                                        }
+                                        Button(
+                                            onClick = { viewModel.requestApplyVaultUser() },
+                                            enabled = !isRenamingFolder,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("settings_apply_vault_user_button"),
+                                        ) {
+                                            Text("Appliquer")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                         BackupFolderSelectorContent(
                             draft = draft,
@@ -650,33 +716,83 @@ fun SettingsScreen(
                             )
                         }
 
+                        val allowedCount = remember(appPolicies) {
+                            appPolicies.count { it.status == AppApprovalStatus.ALLOWED }
+                        }
+                        val deniedCount = remember(appPolicies) {
+                            appPolicies.count { it.status == AppApprovalStatus.DENIED }
+                        }
+                        val pendingCount = remember(appPolicies) {
+                            appPolicies.count { it.status == AppApprovalStatus.PENDING_APPROVAL }
+                        }
+                        val alertCount = remember(appPolicies) {
+                            appPolicies.count { !it.securityAlertMessage.isNullOrBlank() }
+                        }
+                        val summaryLine = when {
+                            appPolicies.isEmpty() -> "Aucune application enregistrée pour le moment"
+                            else -> buildString {
+                                append("$allowedCount autorisée(s) · $deniedCount refusée(s)")
+                                if (pendingCount > 0) append(" · $pendingCount en attente")
+                            }
+                        }
+
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-                        Text(
-                            text = "Applications connectées & planification",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                        if (appPolicies.isEmpty()) {
-                            Text(
-                                text = "Aucune application enregistrée pour le moment. Dès qu'une app appelle REGISTER_APP ou dépose une première sauvegarde, vous pourrez choisir sa fréquence automatique ici.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            appPolicies.forEach { policy ->
-                                AppPolicyCard(
-                                    policy = policy,
-                                    onUpdateStatus = { status ->
-                                        viewModel.setAppPolicyStatus(policy, status)
-                                    },
-                                    onUpdateSchedule = { frequency ->
-                                        viewModel.updateAppSchedule(policy, frequency)
-                                    },
-                                    onRequestNow = {
-                                        viewModel.requestBackupNow(policy)
-                                    },
-                                    onResetPairing = {
-                                        viewModel.resetAppPairing(policy)
-                                    },
+
+                        Surface(
+                            onClick = onOpenAppPermissions,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (alertCount > 0) {
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                                } else {
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                },
+                            ),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("settings_open_app_permissions_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "Gérer les applications (${appPolicies.size})",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                    Text(
+                                        text = summaryLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (alertCount > 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                    ) {
+                                        Text(
+                                            text = "$alertCount alerte(s)",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = "Ouvrir les autorisations des applications",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
@@ -919,7 +1035,7 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "Incrément mineur 3.2.0 : envoi et partage direct de sauvegardes depuis Clouded, nouveaux backends Nextcloud, ownCloud, SMB2/3 et NFSv3, et choix personnalisé du dossier de sauvegarde avec navigateur distant.",
+                                text = "Incrément mineur 3.5.0 : empreinte numérique .sha256 associée aux sauvegardes (vérification IPC sans téléchargement complet) et menu à 3 points dans les autorisations.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -974,6 +1090,97 @@ fun SettingsScreen(
                 showRemoteFolderPicker = false
             },
             onDismiss = { showRemoteFolderPicker = false },
+        )
+    }
+
+    pendingRenamePrompt?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = {
+                if (!isRenamingFolder) {
+                    viewModel.cancelVaultUserRename()
+                }
+            },
+            title = {
+                Text("Renommer le dossier de sauvegarde ?")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Vous changez le nom d'utilisateur de « ${prompt.oldUser} » vers « ${prompt.newUser} ».",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "${prompt.backupFolder}/${prompt.oldUser}/\n→ ${prompt.backupFolder}/${prompt.newUser}/",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                    Text(
+                        text = "Souhaitez-vous renommer le dossier de sauvegarde actuel pour conserver vos sauvegardes existantes ?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (isRenamingFolder) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Text(
+                                text = "Renommage du dossier en cours…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = viewModel::confirmRenameVaultUserFolder,
+                        enabled = !isRenamingFolder,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("rename_vault_user_folder_confirm_button"),
+                    ) {
+                        Text("Renommer le dossier")
+                    }
+                    OutlinedButton(
+                        onClick = viewModel::confirmVaultUserWithoutRename,
+                        enabled = !isRenamingFolder,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("keep_old_vault_user_folder_button"),
+                    ) {
+                        Text("Ne pas renommer")
+                    }
+                    TextButton(
+                        onClick = viewModel::cancelVaultUserRename,
+                        enabled = !isRenamingFolder,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("cancel_rename_vault_user_button"),
+                    ) {
+                        Text("Annuler")
+                    }
+                }
+            },
         )
     }
 }
@@ -1063,202 +1270,6 @@ private fun ConnectionStatusFeedback(testState: ConnectionTestState) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppPolicyCard(
-    policy: AppPolicyEntity,
-    onUpdateStatus: (AppApprovalStatus) -> Unit,
-    onUpdateSchedule: (BackupScheduleFrequency) -> Unit,
-    onRequestNow: () -> Unit,
-    onResetPairing: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(
-            1.dp,
-            if (!policy.securityAlertMessage.isNullOrBlank()) {
-                MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-            },
-        ),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    AppIconBadge(
-                        packageName = policy.packageName,
-                        appName = policy.appLabel,
-                        size = 36.dp,
-                        cornerRadius = 10.dp,
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = policy.appLabel,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                    )
-                    Text(
-                        text = policy.packageName,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(top = 2.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.VerifiedUser,
-                            contentDescription = null,
-                            tint = if (policy.signingCertSha256 != null) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = "SHA-256 : ${IpcSecurity.formatFingerprintShort(policy.signingCertSha256)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = policy.status == AppApprovalStatus.ALLOWED,
-                        onClick = { onUpdateStatus(AppApprovalStatus.ALLOWED) },
-                        label = { Text("Autorisée") },
-                        modifier = Modifier.minimumInteractiveComponentSize(),
-                    )
-                    FilterChip(
-                        selected = policy.status == AppApprovalStatus.DENIED,
-                        onClick = { onUpdateStatus(AppApprovalStatus.DENIED) },
-                        label = { Text("Refusée") },
-                        modifier = Modifier.minimumInteractiveComponentSize(),
-                    )
-                }
-            }
-
-            if (!policy.securityAlertMessage.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = policy.securityAlertMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            }
-
-            if (policy.status == AppApprovalStatus.ALLOWED) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Schedule,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "Fréquence des demandes par Clouded",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(BackupScheduleFrequency.entries) { frequency ->
-                        FilterChip(
-                            selected = policy.scheduleFrequency == frequency,
-                            onClick = { onUpdateSchedule(frequency) },
-                            label = { Text(frequency.label) },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("schedule_chip_${policy.packageName}_${frequency.name.lowercase()}"),
-                        )
-                    }
-                }
-
-                val statusDetails = buildString {
-                    policy.lastRequestStatus?.let { append(it) }
-                    policy.lastAutoBackupAtMillis?.let { ms ->
-                        if (isNotEmpty()) append("\n")
-                        append("Dernière sauvegarde auto : ${Formatters.formatUnixTimestamp(ms / 1000L)}")
-                    }
-                }
-                if (statusDetails.isNotBlank()) {
-                    Text(
-                        text = statusDetails,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onRequestNow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("request_now_${policy.packageName}"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Send,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Demander une sauvegarde maintenant")
-                }
-            }
-
-            if (policy.signingCertSha256 != null || !policy.securityAlertMessage.isNullOrBlank()) {
-                OutlinedButton(
-                    onClick = onResetPairing,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("reset_pairing_${policy.packageName}"),
-                ) {
-                    Text("Réinitialiser l'empreinte (ré-appairer)")
                 }
             }
         }

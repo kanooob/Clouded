@@ -47,4 +47,12 @@ interface BackupDao {
 
     @Query("DELETE FROM backup_records WHERE status = :status")
     suspend fun deleteByStatus(status: TransferStatus)
+
+    @Query("UPDATE backup_records SET vaultUser = :vaultUser, remotePath = :remotePath, updatedAtMillis = :updatedAtMillis WHERE id = :id")
+    suspend fun updateVaultUserAndRemotePath(
+        id: Long,
+        vaultUser: String,
+        remotePath: String,
+        updatedAtMillis: Long = System.currentTimeMillis(),
+    )
 }

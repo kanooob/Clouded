@@ -29,6 +29,14 @@ object BackupVaultClientHelper {
         val cloudedPackage: String,
     )
 
+    data class BackupMetadata(
+        val hasBackup: Boolean,
+        val fileName: String?,
+        val sha256: String?,
+        val sizeBytes: Long,
+        val timestampSeconds: Long,
+    )
+
     /**
      * 1. Appairage léger avec Clouded (recommandé dans les paramètres de votre app).
      */
@@ -76,17 +84,52 @@ object BackupVaultClientHelper {
     }
 
     /**
-     * 2c. Liste uniquement les noms de sauvegardes disponibles.
+     * 2c. Liste les sauvegardes et renvoie les métadonnées + empreinte SHA-256
+     * (de targetFilename ou de la plus récente) sans télécharger le fichier complet.
      */
     fun createListBackupsIntent(
         appName: String,
         system: String = "android",
+        targetFilename: String? = null,
     ): Intent = Intent(BackupVaultContract.ACTION_FETCH).apply {
         setPackage(CLOUDED_PACKAGE)
         putExtra(BackupVaultContract.EXTRA_PROTOCOL_VERSION, PROTOCOL_VERSION)
         putExtra(BackupVaultContract.EXTRA_APP_NAME, appName)
         putExtra(BackupVaultContract.EXTRA_SYSTEM, system)
         putExtra(BackupVaultContract.EXTRA_LIST_ONLY, true)
+        if (!targetFilename.isNullOrBlank()) {
+            putExtra(BackupVaultContract.EXTRA_TARGET_FILENAME, targetFilename)
+        }
+    }
+
+    /**
+     * Extrait les métadonnées d'une sauvegarde renvoyées par ACTION_CONNECT ou ACTION_FETCH
+     * (avec ou sans EXTRA_LIST_ONLY = true) pour vérifier si l'app est à jour sans téléchargement.
+     */
+    fun extractBackupMetadata(resultData: Intent?): BackupMetadata {
+        if (resultData == null) {
+            return BackupMetadata(false, null, null, 0L, 0L)
+        }
+        return BackupMetadata(
+            hasBackup = resultData.getBooleanExtra(BackupVaultContract.EXTRA_HAS_BACKUP, false),
+            fileName = resultData.getStringExtra(BackupVaultContract.EXTRA_FILENAME),
+            sha256 = resultData.getStringExtra(BackupVaultContract.EXTRA_SHA256)
+                ?.trim()
+                ?.takeIf { it.length == 64 }
+                ?.lowercase(),
+            sizeBytes = resultData.getLongExtra(BackupVaultContract.EXTRA_SIZE_BYTES, 0L),
+            timestampSeconds = resultData.getLongExtra(BackupVaultContract.EXTRA_TIMESTAMP_SECONDS, 0L),
+        )
+    }
+
+    /**
+     * Compare en temps constant l'empreinte SHA-256 distante (renvoyée sans télécharger le fichier)
+     * avec l'empreinte locale pour savoir si la sauvegarde de l'application est déjà à jour.
+     */
+    fun isUpToDate(resultData: Intent?, localSha256: String?): Boolean {
+        val remoteSha = extractBackupMetadata(resultData).sha256 ?: return false
+        val cleanLocal = localSha256?.trim()?.takeIf { it.length == 64 } ?: return false
+        return constantTimeEquals(remoteSha, cleanLocal)
     }
 
     /**

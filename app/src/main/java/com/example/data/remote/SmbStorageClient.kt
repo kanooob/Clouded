@@ -5,6 +5,7 @@ import com.example.domain.BackupPathSpec
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
+import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
@@ -15,6 +16,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.EnumSet
@@ -163,6 +165,72 @@ class SmbStorageClient {
         }
     }
 
+    suspend fun uploadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        content: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetPath = toSmbPath(remoteRelativePath)
+            val parentSegments = BackupPathSpec.extractParentFolderSegments(remoteRelativePath)
+            val bytes = content.toByteArray(StandardCharsets.UTF_8)
+
+            withShare(settings) { share ->
+                if (parentSegments.isNotEmpty()) {
+                    ensureDirectories(share, parentSegments)
+                }
+                val file = share.openFile(
+                    targetPath,
+                    EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                    null,
+                )
+                file.use { remoteFile ->
+                    remoteFile.outputStream.use { dst ->
+                        dst.write(bytes)
+                        dst.flush()
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun downloadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        maxBytes: Int = 256,
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetPath = toSmbPath(remoteRelativePath)
+            withShare(settings) { share ->
+                if (!share.fileExists(targetPath)) return@withShare null
+                val file = share.openFile(
+                    targetPath,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null,
+                )
+                file.use { remoteFile ->
+                    remoteFile.inputStream.use { src ->
+                        val buffer = ByteArray(maxBytes + 1)
+                        var offset = 0
+                        while (offset < buffer.size) {
+                            val read = src.read(buffer, offset, buffer.size - offset)
+                            if (read <= 0) break
+                            offset += read
+                        }
+                        if (offset == 0 || offset > maxBytes) return@withShare null
+                        String(buffer, 0, offset, StandardCharsets.UTF_8)
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun listDirectory(
         settings: VaultSettings,
         remoteRelativeDir: String,
@@ -284,6 +352,38 @@ class SmbStorageClient {
                 if (share.fileExists(targetPath)) {
                     share.rm(targetPath)
                 }
+            }
+        }
+    }
+
+    suspend fun renameDirectory(
+        settings: VaultSettings,
+        oldRelativeDir: String,
+        newRelativeDir: String,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val oldPath = toSmbPath(oldRelativeDir)
+            val newPath = toSmbPath(newRelativeDir)
+            if (oldPath == newPath) return@runCatching false
+            withShare(settings) { share ->
+                if (!share.folderExists(oldPath)) {
+                    return@withShare false
+                }
+                if (share.folderExists(newPath)) {
+                    throw IOException("Le dossier de destination existe déjà sur le partage SMB.")
+                }
+                val directory = share.openDirectory(
+                    oldPath,
+                    EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    EnumSet.of(SMB2CreateOptions.FILE_DIRECTORY_FILE),
+                )
+                directory.use { dir ->
+                    dir.rename(newPath, false)
+                }
+                true
             }
         }
     }

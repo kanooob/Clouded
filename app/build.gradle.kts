@@ -17,8 +17,8 @@ android {
     applicationId = "fr.galaxie.clouded"
     minSdk = 24
     targetSdk = 36
-    versionCode = 30200
-    versionName = "3.2.0"
+    versionCode = 30500
+    versionName = "3.5.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

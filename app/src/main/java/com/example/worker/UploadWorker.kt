@@ -71,12 +71,10 @@ class UploadWorker(
                 return finishOrRetry(
                     result = localSave,
                     backupDao = backupDao,
-                    recordId = recordId,
+                    record = record,
+                    settings = settings,
                     localFile = localFile,
                     localPath = localPath,
-                    callingPackage = record.callingPackage,
-                    systemName = record.systemName,
-                    vaultUser = record.vaultUser,
                     fallbackError = "Erreur d'écriture locale",
                 )
             }
@@ -100,12 +98,10 @@ class UploadWorker(
                 return finishOrRetry(
                     result = uploadResult,
                     backupDao = backupDao,
-                    recordId = recordId,
+                    record = record,
+                    settings = settings,
                     localFile = localFile,
                     localPath = localPath,
-                    callingPackage = record.callingPackage,
-                    systemName = record.systemName,
-                    vaultUser = record.vaultUser,
                     fallbackError = "Erreur lors de l'envoi S3",
                 )
             }
@@ -137,12 +133,10 @@ class UploadWorker(
                 return finishOrRetry(
                     result = uploadResult,
                     backupDao = backupDao,
-                    recordId = recordId,
+                    record = record,
+                    settings = settings,
                     localFile = localFile,
                     localPath = localPath,
-                    callingPackage = record.callingPackage,
-                    systemName = record.systemName,
-                    vaultUser = record.vaultUser,
                     fallbackError = "Erreur lors de l'envoi ${settings.storageMode.shortLabel}",
                 )
             }
@@ -166,12 +160,10 @@ class UploadWorker(
                 return finishOrRetry(
                     result = uploadResult,
                     backupDao = backupDao,
-                    recordId = recordId,
+                    record = record,
+                    settings = settings,
                     localFile = localFile,
                     localPath = localPath,
-                    callingPackage = record.callingPackage,
-                    systemName = record.systemName,
-                    vaultUser = record.vaultUser,
                     fallbackError = "Erreur lors de l'envoi SMB",
                 )
             }
@@ -195,12 +187,10 @@ class UploadWorker(
                 return finishOrRetry(
                     result = uploadResult,
                     backupDao = backupDao,
-                    recordId = recordId,
+                    record = record,
+                    settings = settings,
                     localFile = localFile,
                     localPath = localPath,
-                    callingPackage = record.callingPackage,
-                    systemName = record.systemName,
-                    vaultUser = record.vaultUser,
                     fallbackError = "Erreur lors de l'envoi NFS",
                 )
             }
@@ -223,32 +213,31 @@ class UploadWorker(
     private suspend fun finishOrRetry(
         result: kotlin.Result<Unit>,
         backupDao: com.example.data.local.BackupDao,
-        recordId: Long,
+        record: com.example.data.local.BackupRecord,
+        settings: com.example.data.prefs.VaultSettings,
         localFile: File,
         localPath: String,
-        callingPackage: String,
-        systemName: String,
-        vaultUser: String,
         fallbackError: String,
     ): Result {
         val app = applicationContext as CloudedApplication
         return if (result.isSuccess) {
+            app.container.backupRepository.saveSidecarSha256BestEffort(settings, record)
             localFile.delete()
             backupDao.updateTransferState(
-                id = recordId,
+                id = record.id,
                 status = TransferStatus.SYNCED,
                 errorMessage = null,
                 localPath = null,
             )
             app.container.backupRepository.enforceRetentionPolicy(
-                packageId = callingPackage,
-                systemName = systemName,
-                vaultUser = vaultUser,
+                packageId = record.callingPackage,
+                systemName = record.systemName,
+                vaultUser = record.vaultUser,
             )
             Result.success()
         } else {
             val msg = result.exceptionOrNull()?.message ?: fallbackError
-            handleTransferFailure(backupDao, recordId, localPath, msg)
+            handleTransferFailure(backupDao, record.id, localPath, msg)
         }
     }
 

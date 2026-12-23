@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -139,7 +140,11 @@ class LocalVaultStorage(
             if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching emptyList()
                 listTreeChildren(treeUri, dirDocId)
-                    .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
+                    .filter {
+                        !it.isDirectory &&
+                            BackupPathSpec.isSafeFileName(it.name) &&
+                            !BackupPathSpec.isSidecarFile(it.name)
+                    }
                     .map { child ->
                         WebDavResource(
                             name = child.name,
@@ -157,7 +162,12 @@ class LocalVaultStorage(
                 val appDir = resolveConfinedFile(root, segments.joinToString("/"))
                 if (!appDir.exists() || !appDir.isDirectory) return@runCatching emptyList()
                 appDir.listFiles()
-                    ?.filter { it.isFile && !it.name.endsWith(".part") && BackupPathSpec.isSafeFileName(it.name) }
+                    ?.filter {
+                        it.isFile &&
+                            !it.name.endsWith(".part") &&
+                            BackupPathSpec.isSafeFileName(it.name) &&
+                            !BackupPathSpec.isSidecarFile(it.name)
+                    }
                     ?.map { file ->
                         WebDavResource(
                             name = file.name,
@@ -172,6 +182,114 @@ class LocalVaultStorage(
                     }
                     .orEmpty()
             }
+        }
+    }
+
+    suspend fun saveSidecarSha256(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        backupFileName: String,
+        sha256Hex: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedSha = BackupPathSpec.normalizeSha256Hex(sha256Hex)
+                ?: throw IllegalArgumentException("Empreinte SHA-256 invalide.")
+            require(BackupPathSpec.isSafeFileName(backupFileName)) { "Nom de fichier invalide." }
+            val sidecarName = BackupPathSpec.sidecarSha256Name(backupFileName)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
+            val bytes = normalizedSha.toByteArray(StandardCharsets.UTF_8)
+            val treeUri = parseTreeUri(settings)
+            if (treeUri != null) {
+                var currentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                for (segment in segments) {
+                    currentDocId = ensureTreeDirectory(treeUri, currentDocId, segment)
+                        ?: throw IOException("Impossible de créer le dossier local : $segment")
+                }
+                val existingFile = listTreeChildren(treeUri, currentDocId)
+                    .firstOrNull { !it.isDirectory && it.name == sidecarName }
+                val targetDocUri = if (existingFile != null) {
+                    DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFile.documentId)
+                } else {
+                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
+                    DocumentsContract.createDocument(
+                        context.contentResolver,
+                        parentUri,
+                        "text/plain",
+                        sidecarName,
+                    ) ?: throw IOException("Impossible de créer l'empreinte locale : $sidecarName")
+                }
+                val output = context.contentResolver.openOutputStream(targetDocUri, "wt")
+                    ?: throw IOException("Impossible d'écrire l'empreinte locale : $sidecarName")
+                output.use { dst ->
+                    dst.write(bytes)
+                    dst.flush()
+                }
+            } else {
+                val root = internalVaultRoot()
+                val folder = resolveConfinedFile(root, segments.joinToString("/")).apply { mkdirs() }
+                val destination = resolveConfinedFile(root, (segments + sidecarName).joinToString("/"))
+                val tempFile = File(folder, "$sidecarName.part")
+                tempFile.writeBytes(bytes)
+                if (destination.exists()) destination.delete()
+                if (!tempFile.renameTo(destination)) {
+                    tempFile.copyTo(destination, overwrite = true)
+                    tempFile.delete()
+                }
+            }
+        }
+    }
+
+    suspend fun readSidecarSha256(
+        settings: VaultSettings,
+        vaultUser: String,
+        systemName: String,
+        packageId: String,
+        backupFileName: String,
+        maxBytes: Int = MAX_SIDECAR_BYTES,
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(BackupPathSpec.isSafeFileName(backupFileName)) { "Nom de fichier invalide." }
+            val sidecarName = BackupPathSpec.sidecarSha256Name(backupFileName)
+            val segments = BackupPathSpec.buildRemoteFolderSegments(
+                vaultUser = vaultUser,
+                system = systemName,
+                packageId = packageId,
+                rootFolder = settings.effectiveBackupFolder,
+            )
+            val treeUri = parseTreeUri(settings)
+            val rawText = if (treeUri != null) {
+                val dirDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching null
+                val entry = listTreeChildren(treeUri, dirDocId)
+                    .firstOrNull { !it.isDirectory && it.name == sidecarName }
+                    ?: return@runCatching null
+                if (entry.sizeBytes > maxBytes) return@runCatching null
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
+                val input = context.contentResolver.openInputStream(docUri) ?: return@runCatching null
+                input.use { src ->
+                    val buffer = ByteArray(maxBytes)
+                    val read = src.read(buffer)
+                    if (read <= 0) return@runCatching null
+                    String(buffer, 0, read, StandardCharsets.UTF_8)
+                }
+            } else {
+                val root = internalVaultRoot()
+                val file = resolveConfinedFile(root, (segments + sidecarName).joinToString("/"))
+                if (!file.exists() || !file.isFile || file.length() > maxBytes) return@runCatching null
+                file.inputStream().use { src ->
+                    val buffer = ByteArray(maxBytes)
+                    val read = src.read(buffer)
+                    if (read <= 0) return@runCatching null
+                    String(buffer, 0, read, StandardCharsets.UTF_8)
+                }
+            }
+            BackupPathSpec.normalizeSha256Hex(rawText)
         }
     }
 
@@ -289,15 +407,22 @@ class LocalVaultStorage(
                 packageId = packageId,
                 rootFolder = settings.effectiveBackupFolder,
             )
+            val sidecarName = BackupPathSpec.sidecarSha256Name(fileName)
             val treeUri = parseTreeUri(settings)
             if (treeUri != null) {
                 val dirDocId = findTreeDirectory(treeUri, segments) ?: return@runCatching
-                val fileEntry = listTreeChildren(treeUri, dirDocId)
-                    .firstOrNull { !it.isDirectory && it.name == fileName }
-                    ?: return@runCatching
-                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, fileEntry.documentId)
-                if (!DocumentsContract.deleteDocument(context.contentResolver, docUri)) {
-                    throw IOException("Impossible de supprimer $fileName")
+                val children = listTreeChildren(treeUri, dirDocId)
+                val fileEntry = children.firstOrNull { !it.isDirectory && it.name == fileName }
+                if (fileEntry != null) {
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, fileEntry.documentId)
+                    if (!DocumentsContract.deleteDocument(context.contentResolver, docUri)) {
+                        throw IOException("Impossible de supprimer $fileName")
+                    }
+                }
+                val sidecarEntry = children.firstOrNull { !it.isDirectory && it.name == sidecarName }
+                if (sidecarEntry != null) {
+                    val sidecarUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, sidecarEntry.documentId)
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, sidecarUri) }
                 }
             } else {
                 val root = internalVaultRoot()
@@ -305,6 +430,57 @@ class LocalVaultStorage(
                 if (targetFile.exists() && !targetFile.delete()) {
                     throw IOException("Impossible de supprimer $fileName")
                 }
+                val sidecarFile = resolveConfinedFile(root, (segments + sidecarName).joinToString("/"))
+                if (sidecarFile.exists()) {
+                    runCatching { sidecarFile.delete() }
+                }
+            }
+        }
+    }
+
+    suspend fun renameUserFolder(
+        settings: VaultSettings,
+        oldVaultUser: String,
+        newVaultUser: String,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeOld = BackupPathSpec.sanitizeUser(oldVaultUser)
+            val safeNew = BackupPathSpec.sanitizeUser(newVaultUser)
+            if (safeOld == safeNew) return@runCatching false
+
+            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
+            val treeUri = parseTreeUri(settings)
+            if (treeUri != null) {
+                val parentDocId = findTreeDirectory(treeUri, folderSegments) ?: return@runCatching false
+                val children = listTreeChildren(treeUri, parentDocId)
+                val oldEntry = children.firstOrNull { it.isDirectory && it.name == safeOld }
+                    ?: return@runCatching false
+                if (children.any { it.isDirectory && it.name == safeNew }) {
+                    throw IOException("Un dossier « $safeNew » existe déjà dans ${settings.effectiveBackupFolder}/.")
+                }
+                val oldDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, oldEntry.documentId)
+                val renamedUri = try {
+                    DocumentsContract.renameDocument(context.contentResolver, oldDocUri, safeNew)
+                } catch (e: Exception) {
+                    throw IOException("Le fournisseur de fichiers n'a pas permis de renommer « $safeOld » en « $safeNew ».", e)
+                }
+                if (renamedUri == null) {
+                    throw IOException("Impossible de renommer le dossier « $safeOld » en « $safeNew ».")
+                }
+                true
+            } else {
+                val root = internalVaultRoot()
+                val oldDir = resolveConfinedFile(root, (folderSegments + safeOld).joinToString("/"))
+                if (!oldDir.exists() || !oldDir.isDirectory) return@runCatching false
+                val newDir = resolveConfinedFile(root, (folderSegments + safeNew).joinToString("/"))
+                if (newDir.exists()) {
+                    throw IOException("Un dossier « $safeNew » existe déjà dans ${settings.effectiveBackupFolder}/.")
+                }
+                newDir.parentFile?.mkdirs()
+                if (!oldDir.renameTo(newDir)) {
+                    throw IOException("Impossible de renommer le dossier local « $safeOld » en « $safeNew ».")
+                }
+                true
             }
         }
     }
@@ -465,5 +641,6 @@ class LocalVaultStorage(
     companion object {
         private const val INTERNAL_VAULT_FOLDER = "local_vault"
         private const val STREAM_BUFFER_BYTES = 64 * 1024
+        private const val MAX_SIDECAR_BYTES = 256
     }
 }

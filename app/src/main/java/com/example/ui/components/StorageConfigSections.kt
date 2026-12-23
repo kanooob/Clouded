@@ -5,8 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,7 +22,6 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,8 +49,6 @@ import com.example.data.prefs.StorageMode
 import com.example.data.prefs.VaultSettings
 import com.example.domain.BackupPathSpec
 import com.example.ui.viewmodel.ConnectionTestState
-
-private val backupFolderPresets = listOf("backup", "Clouded", "Sauvegardes", "Clouded/Mobile")
 
 @Composable
 fun StorageModeOptionTile(
@@ -152,7 +147,6 @@ fun StorageModeOptionTile(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BackupFolderSelectorContent(
     draft: VaultSettings,
@@ -204,22 +198,6 @@ fun BackupFolderSelectorContent(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Parcourir")
             }
-        }
-    }
-
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        backupFolderPresets.forEach { preset ->
-            FilterChip(
-                selected = sanitizedFolder.equals(preset, ignoreCase = true),
-                onClick = { onBackupFolderChange(preset) },
-                label = { Text(preset) },
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("settings_folder_preset_${preset.replace('/', '_').lowercase()}"),
-            )
         }
     }
 

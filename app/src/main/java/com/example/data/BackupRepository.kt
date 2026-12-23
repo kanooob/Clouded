@@ -68,6 +68,13 @@ data class FetchedBackup(
     val timestampSeconds: Long,
 )
 
+data class BackupFingerprint(
+    val fileName: String,
+    val sha256: String?,
+    val sizeBytes: Long,
+    val timestampSeconds: Long,
+)
+
 class BackupNotFoundException(message: String) : IOException(message)
 class BackupSizeLimitException(message: String) : IOException(message)
 class BackupIntegrityException(message: String) : SecurityException(message)
@@ -430,6 +437,16 @@ class BackupRepository(
                         sourceFile = localFile,
                     )
                     if (saveResult.isSuccess) {
+                        runCatching {
+                            localVaultStorage.saveSidecarSha256(
+                                settings = settings,
+                                vaultUser = settings.vaultUser,
+                                systemName = resolvedSystem,
+                                packageId = safePackage,
+                                backupFileName = generatedFileName,
+                                sha256Hex = computedSha256,
+                            )
+                        }
                         localFile.delete()
                         backupDao.updateTransferState(
                             id = insertedId,
@@ -499,6 +516,7 @@ class BackupRepository(
                     sourceFile = localFile,
                 )
                 if (saveResult.isSuccess) {
+                    saveSidecarSha256BestEffort(settings, record)
                     localFile.delete()
                     backupDao.updateTransferState(
                         id = recordId,
@@ -586,7 +604,7 @@ class BackupRepository(
                 }
                 s3StorageClient.listObjects(settings, remoteDir, delimiter = "/").map { res ->
                     res.files
-                        .filter { BackupPathSpec.isSafeFileName(it.name) }
+                        .filter { BackupPathSpec.isSafeFileName(it.name) && !BackupPathSpec.isSidecarFile(it.name) }
                         .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
                 }
             }
@@ -596,7 +614,11 @@ class BackupRepository(
                 }
                 smbStorageClient.listDirectory(settings, remoteDir).map { resources ->
                     resources
-                        .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
+                        .filter {
+                            !it.isDirectory &&
+                                BackupPathSpec.isSafeFileName(it.name) &&
+                                !BackupPathSpec.isSidecarFile(it.name)
+                        }
                         .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
                 }
             }
@@ -606,7 +628,11 @@ class BackupRepository(
                 }
                 nfsStorageClient.listDirectory(settings, remoteDir).map { resources ->
                     resources
-                        .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
+                        .filter {
+                            !it.isDirectory &&
+                                BackupPathSpec.isSafeFileName(it.name) &&
+                                !BackupPathSpec.isSidecarFile(it.name)
+                        }
                         .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
                 }
             }
@@ -616,13 +642,121 @@ class BackupRepository(
                 }
                 webDavClient.listDirectory(settings, remoteDir).map { resources ->
                     resources
-                        .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
+                        .filter {
+                            !it.isDirectory &&
+                                BackupPathSpec.isSafeFileName(it.name) &&
+                                !BackupPathSpec.isSidecarFile(it.name)
+                        }
                         .sortedByDescending {
                             BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L
                         }
                 }
             }
         }
+    }
+
+    suspend fun saveSidecarSha256BestEffort(
+        settings: VaultSettings,
+        record: BackupRecord,
+    ) = withContext(Dispatchers.IO) {
+        val normalizedSha = BackupPathSpec.normalizeSha256Hex(record.sha256) ?: return@withContext
+        val sidecarRemotePath = BackupPathSpec.sidecarSha256Name(record.remotePath)
+        runCatching {
+            when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.saveSidecarSha256(
+                    settings = settings,
+                    vaultUser = record.vaultUser,
+                    systemName = record.systemName,
+                    packageId = record.callingPackage,
+                    backupFileName = record.fileName,
+                    sha256Hex = normalizedSha,
+                )
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.uploadSmallText(settings, sidecarRemotePath, normalizedSha)
+                StorageMode.SMB -> smbStorageClient.uploadSmallText(settings, sidecarRemotePath, normalizedSha)
+                StorageMode.NFS -> nfsStorageClient.uploadSmallText(settings, sidecarRemotePath, normalizedSha)
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.uploadSmallText(settings, sidecarRemotePath, normalizedSha)
+            }
+        }
+    }
+
+    /**
+     * Retourne les métadonnées (dont l'empreinte SHA-256) d'une sauvegarde sans jamais
+     * télécharger le fichier complet : consulte d'abord la base locale, puis lit uniquement
+     * le petit fichier compagnon `<nom>.sha256` (~64 octets) sur le backend configuré.
+     */
+    suspend fun resolveBackupFingerprint(
+        callingPackage: String,
+        extraSystem: String?,
+        targetFilename: String? = null,
+        availableFiles: List<WebDavResource>? = null,
+    ): Result<BackupFingerprint?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safePackage = BackupPathSpec.sanitizePackageId(callingPackage)
+            require(safePackage.isNotBlank()) { "Identifiant de package invalide." }
+            val safeSystem = BackupPathSpec.sanitizeSystem(extraSystem)
+            val files = availableFiles ?: listRemoteFilesForPackage(safePackage, safeSystem).getOrThrow()
+
+            val chosen = if (!targetFilename.isNullOrBlank()) {
+                require(BackupPathSpec.isSafeFileName(targetFilename)) { "Nom de fichier demandé invalide." }
+                files.firstOrNull { it.name == targetFilename }
+            } else {
+                files.firstOrNull()
+            } ?: return@runCatching null
+
+            val localMatchSha = backupDao.getRecordsForPackage(safePackage)
+                .firstOrNull { it.fileName == chosen.name && !it.sha256.isNullOrBlank() }
+                ?.let { BackupPathSpec.normalizeSha256Hex(it.sha256) }
+
+            val resolvedSha = localMatchSha ?: readSidecarSha256BestEffort(
+                settings = settingsRepository.currentSettings(),
+                safeSystem = safeSystem,
+                safePackage = safePackage,
+                fileName = chosen.name,
+            )
+
+            val timestampSeconds = BackupPathSpec.extractUnixTimestampPrefix(chosen.name) ?: 0L
+            BackupFingerprint(
+                fileName = chosen.name,
+                sha256 = resolvedSha,
+                sizeBytes = chosen.sizeBytes,
+                timestampSeconds = timestampSeconds,
+            )
+        }
+    }
+
+    private suspend fun readSidecarSha256BestEffort(
+        settings: VaultSettings,
+        safeSystem: String,
+        safePackage: String,
+        fileName: String,
+    ): String? {
+        val sidecarRemotePath = BackupPathSpec.sidecarSha256Name(
+            BackupPathSpec.buildRemoteFilePath(
+                vaultUser = settings.vaultUser,
+                system = safeSystem,
+                packageId = safePackage,
+                fileName = fileName,
+                rootFolder = settings.effectiveBackupFolder,
+            ),
+        )
+        val raw = runCatching {
+            when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.readSidecarSha256(
+                    settings = settings,
+                    vaultUser = settings.vaultUser,
+                    systemName = safeSystem,
+                    packageId = safePackage,
+                    backupFileName = fileName,
+                ).getOrNull()
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.downloadSmallText(settings, sidecarRemotePath).getOrNull()
+                StorageMode.SMB -> smbStorageClient.downloadSmallText(settings, sidecarRemotePath).getOrNull()
+                StorageMode.NFS -> nfsStorageClient.downloadSmallText(settings, sidecarRemotePath).getOrNull()
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.downloadSmallText(settings, sidecarRemotePath).getOrNull()
+            }
+        }.getOrNull()
+        return BackupPathSpec.normalizeSha256Hex(raw)
     }
 
     suspend fun fetchRemoteBackupForPackage(
@@ -791,7 +925,7 @@ class BackupRepository(
                     if (pkgId.isBlank()) continue
                     val files = s3StorageClient.listObjects(settings, "$systemDir/$pkgId", delimiter = "/")
                         .getOrNull()?.files
-                        ?.filter { BackupPathSpec.isSafeFileName(it.name) }
+                        ?.filter { BackupPathSpec.isSafeFileName(it.name) && !BackupPathSpec.isSidecarFile(it.name) }
                         ?.sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
                         .orEmpty()
                     groups += RemoteAppGroup(
@@ -819,7 +953,11 @@ class BackupRepository(
                     if (pkgId.isBlank()) continue
                     val files = smbStorageClient.listDirectory(settings, "$systemDir/$pkgId")
                         .getOrDefault(emptyList())
-                        .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
+                        .filter {
+                            !it.isDirectory &&
+                                BackupPathSpec.isSafeFileName(it.name) &&
+                                !BackupPathSpec.isSidecarFile(it.name)
+                        }
                         .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
                     groups += RemoteAppGroup(
                         packageId = pkgId,
@@ -846,7 +984,11 @@ class BackupRepository(
                     if (pkgId.isBlank()) continue
                     val files = nfsStorageClient.listDirectory(settings, "$systemDir/$pkgId")
                         .getOrDefault(emptyList())
-                        .filter { !it.isDirectory && BackupPathSpec.isSafeFileName(it.name) }
+                        .filter {
+                            !it.isDirectory &&
+                                BackupPathSpec.isSafeFileName(it.name) &&
+                                !BackupPathSpec.isSidecarFile(it.name)
+                        }
                         .sortedByDescending { BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L }
                     groups += RemoteAppGroup(
                         packageId = pkgId,
@@ -873,7 +1015,11 @@ class BackupRepository(
                     if (pkgId.isBlank()) continue
                     val filesResult = webDavClient.listDirectory(settings, "$systemDir/$pkgId")
                     val files = filesResult.getOrDefault(emptyList())
-                        .filter { !it.isDirectory }
+                        .filter {
+                            !it.isDirectory &&
+                                BackupPathSpec.isSafeFileName(it.name) &&
+                                !BackupPathSpec.isSidecarFile(it.name)
+                        }
                         .sortedByDescending {
                             BackupPathSpec.extractUnixTimestampPrefix(it.name) ?: 0L
                         }
@@ -902,7 +1048,8 @@ class BackupRepository(
             fileName = fileName,
             rootFolder = settings.effectiveBackupFolder,
         )
-        return when (settings.storageMode) {
+        val sidecarPath = BackupPathSpec.sidecarSha256Name(remotePath)
+        val result = when (settings.storageMode) {
             StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.deleteBackup(
                 settings = settings,
                 vaultUser = settings.vaultUser,
@@ -915,6 +1062,23 @@ class BackupRepository(
             StorageMode.NFS -> nfsStorageClient.deleteResource(settings, remotePath)
             StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
                 webDavClient.deleteResource(settings, remotePath)
+        }
+        if (result.isSuccess && settings.storageMode != StorageMode.LOCAL && settings.storageMode != StorageMode.SAF_FOLDER) {
+            deleteSidecarBestEffort(settings, sidecarPath)
+        }
+        return result
+    }
+
+    private suspend fun deleteSidecarBestEffort(settings: VaultSettings, sidecarRemotePath: String) {
+        runCatching {
+            when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> Unit
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.deleteObject(settings, sidecarRemotePath)
+                StorageMode.SMB -> smbStorageClient.deleteResource(settings, sidecarRemotePath)
+                StorageMode.NFS -> nfsStorageClient.deleteResource(settings, sidecarRemotePath)
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.deleteResource(settings, sidecarRemotePath)
+            }
         }
     }
 
@@ -1054,6 +1218,66 @@ class BackupRepository(
         }
     }
 
+    suspend fun renameUserBackupFolder(
+        settings: VaultSettings,
+        oldVaultUser: String,
+        newVaultUser: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeOld = BackupPathSpec.sanitizeUser(oldVaultUser)
+            val safeNew = BackupPathSpec.sanitizeUser(newVaultUser)
+            val rootFolder = settings.effectiveBackupFolder
+            if (safeOld == safeNew) {
+                return@runCatching "Nom d'utilisateur inchangé (@$safeNew)."
+            }
+
+            val oldRelativeDir = "$rootFolder/$safeOld"
+            val newRelativeDir = "$rootFolder/$safeNew"
+
+            val renamed = when (settings.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER ->
+                    localVaultStorage.renameUserFolder(settings, safeOld, safeNew)
+                StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
+                    webDavClient.renameDirectory(settings, oldRelativeDir, newRelativeDir)
+                StorageMode.SMB ->
+                    smbStorageClient.renameDirectory(settings, oldRelativeDir, newRelativeDir)
+                StorageMode.NFS ->
+                    nfsStorageClient.renameDirectory(settings, oldRelativeDir, newRelativeDir)
+                StorageMode.S3_COMPATIBLE ->
+                    s3StorageClient.renamePrefix(settings, oldRelativeDir, newRelativeDir)
+            }.getOrThrow()
+
+            val oldPrefix = "$oldRelativeDir/"
+            val newPrefix = "$newRelativeDir/"
+            val allRecords = backupDao.getAllRecords()
+            var updatedCount = 0
+            for (record in allRecords) {
+                if (BackupPathSpec.sanitizeUser(record.vaultUser) == safeOld) {
+                    val updatedRemote = if (record.remotePath.startsWith(oldPrefix)) {
+                        newPrefix + record.remotePath.removePrefix(oldPrefix)
+                    } else {
+                        record.remotePath
+                    }
+                    backupDao.updateVaultUserAndRemotePath(
+                        id = record.id,
+                        vaultUser = safeNew,
+                        remotePath = updatedRemote,
+                    )
+                    updatedCount++
+                }
+            }
+
+            settingsRepository.updateSettings(settings.copy(vaultUser = safeNew))
+
+            if (renamed) {
+                val suffix = if (updatedCount > 0) " ($updatedCount entrée(s) mise(s) à jour)." else "."
+                "Dossier renommé en « $newRelativeDir/ »$suffix"
+            } else {
+                "Nom d'utilisateur changé vers @$safeNew (aucun ancien dossier trouvé)."
+            }
+        }
+    }
+
     suspend fun enforceRetentionPolicy(
         packageId: String,
         systemName: String = BackupPathSpec.DEFAULT_SYSTEM,
@@ -1096,6 +1320,9 @@ class BackupRepository(
                     webDavClient.deleteResource(settings, remotePath)
             }
             if (result.isSuccess) {
+                if (settings.storageMode != StorageMode.LOCAL && settings.storageMode != StorageMode.SAF_FOLDER) {
+                    deleteSidecarBestEffort(settings, BackupPathSpec.sidecarSha256Name(remotePath))
+                }
                 deletedCount++
                 backupDao.deleteByPackageAndFileName(safePackage, file.name)
             }

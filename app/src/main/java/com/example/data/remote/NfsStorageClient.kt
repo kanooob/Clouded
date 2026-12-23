@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -134,6 +135,52 @@ class NfsStorageClient {
         }
     }
 
+    suspend fun uploadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        content: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val nfs = connectNfs(settings)
+            val parentSegments = BackupPathSpec.extractParentFolderSegments(remoteRelativePath)
+            if (parentSegments.isNotEmpty()) {
+                ensureDirectories(nfs, parentSegments)
+            }
+            val target = Nfs3File(nfs, normalizeNfsPath(remoteRelativePath))
+            if (!target.exists()) {
+                target.createNewFile()
+            }
+            NfsFileOutputStream(target).use { dst ->
+                dst.write(content.toByteArray(StandardCharsets.UTF_8))
+                dst.flush()
+            }
+        }
+    }
+
+    suspend fun downloadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        maxBytes: Int = 256,
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val nfs = connectNfs(settings)
+            val target = Nfs3File(nfs, normalizeNfsPath(remoteRelativePath))
+            if (!target.exists()) return@runCatching null
+            if (target.length() > maxBytes) return@runCatching null
+            NfsFileInputStream(target).use { src ->
+                val buffer = ByteArray(maxBytes + 1)
+                var offset = 0
+                while (offset < buffer.size) {
+                    val read = src.read(buffer, offset, buffer.size - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                if (offset == 0 || offset > maxBytes) return@runCatching null
+                String(buffer, 0, offset, StandardCharsets.UTF_8)
+            }
+        }
+    }
+
     suspend fun listDirectory(
         settings: VaultSettings,
         remoteRelativeDir: String,
@@ -233,6 +280,29 @@ class NfsStorageClient {
             if (target.exists()) {
                 target.delete()
             }
+        }
+    }
+
+    suspend fun renameDirectory(
+        settings: VaultSettings,
+        oldRelativeDir: String,
+        newRelativeDir: String,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val oldPath = normalizeNfsPath(oldRelativeDir)
+            val newPath = normalizeNfsPath(newRelativeDir)
+            if (oldPath == newPath) return@runCatching false
+            val nfs = connectNfs(settings)
+            val oldDir = Nfs3File(nfs, oldPath)
+            if (!oldDir.exists()) return@runCatching false
+            val newDir = Nfs3File(nfs, newPath)
+            if (newDir.exists()) {
+                throw IOException("Le dossier de destination existe déjà sur le serveur NFS.")
+            }
+            if (!oldDir.renameTo(newDir)) {
+                throw IOException("Impossible de renommer le dossier NFS (vérifiez les droits UID/GID).")
+            }
+            true
         }
     }
 

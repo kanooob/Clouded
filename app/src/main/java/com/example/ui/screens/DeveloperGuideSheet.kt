@@ -144,6 +144,33 @@ fun DeveloperGuideSheet(
         """.trimIndent()
     }
 
+    val checkFingerprintSnippet = remember(cloudedPackage) {
+        """
+        // Vérifier si l'app est à jour SANS télécharger le fichier complet
+        // (fonctionne aussi via ACTION_CONNECT qui renvoie la dernière empreinte)
+        val checkIntent = Intent("${BackupVaultContract.ACTION_FETCH}").apply {
+            setPackage("$cloudedPackage")
+            putExtra("${BackupVaultContract.EXTRA_PROTOCOL_VERSION}", ${BackupVaultContract.PROTOCOL_VERSION})
+            putExtra("${BackupVaultContract.EXTRA_APP_NAME}", "mon_app")
+            putExtra("${BackupVaultContract.EXTRA_SYSTEM}", "android")
+            putExtra("${BackupVaultContract.EXTRA_LIST_ONLY}", true)
+            // Optionnel : cibler un fichier précis
+            // putExtra("${BackupVaultContract.EXTRA_TARGET_FILENAME}", "1700000000-mon_app.zip")
+        }
+        checkLauncher.launch(checkIntent)
+
+        // Dans le callback ActivityResult (RESULT_OK) :
+        val hasBackup = result.data?.getBooleanExtra("${BackupVaultContract.EXTRA_HAS_BACKUP}", false) == true
+        val remoteFile = result.data?.getStringExtra("${BackupVaultContract.EXTRA_FILENAME}")
+        val remoteSha256 = result.data?.getStringExtra("${BackupVaultContract.EXTRA_SHA256}") // 64 hex ou null
+        val remoteSize = result.data?.getLongExtra("${BackupVaultContract.EXTRA_SIZE_BYTES}", 0L) ?: 0L
+        val remoteTs = result.data?.getLongExtra("${BackupVaultContract.EXTRA_TIMESTAMP_SECONDS}", 0L) ?: 0L
+        val isUpToDate = hasBackup && remoteSha256 != null &&
+            remoteSha256.equals(localSha256, ignoreCase = true)
+        // Si !isUpToDate -> lancer ACTION_FETCH sans EXTRA_LIST_ONLY pour télécharger
+        """.trimIndent()
+    }
+
     val autoRequestSnippet = remember(cloudedPackage) {
         """
         // A. Appairage léger optionnel (sinon fait au premier FETCH ou DEPOSIT)
@@ -228,7 +255,7 @@ fun DeveloperGuideSheet(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Protocole définitif v${BackupVaultContract.PROTOCOL_VERSION} avec authentification mutuelle (signatures SHA-256 épinglées, PendingIntent immuable, mode strict, intégrité SHA-256).",
+                    text = "Protocole définitif v${BackupVaultContract.PROTOCOL_VERSION} avec authentification mutuelle (signatures SHA-256 épinglées, PendingIntent immuable, mode strict, empreinte compagnon .sha256).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -358,6 +385,21 @@ fun DeveloperGuideSheet(
             item {
                 GuideStepBlock(
                     stepNumber = "4",
+                    title = "Vérifier l'empreinte sans télécharger",
+                    description = "Utilisez EXTRA_LIST_ONLY = true (ou ACTION_CONNECT) pour lire l'empreinte SHA-256, la taille et l'horodatage de la sauvegarde depuis son fichier compagnon .sha256 sans rapatrier toute l'archive.",
+                    code = checkFingerprintSnippet,
+                    copied = copiedBlockId == "check_fingerprint",
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(checkFingerprintSnippet))
+                        copiedBlockId = "check_fingerprint"
+                    },
+                    copyTag = "copy_check_fingerprint_snippet",
+                )
+            }
+
+            item {
+                GuideStepBlock(
+                    stepNumber = "5",
                     title = "Répondre aux demandes Clouded",
                     description = "Vérifiez le PendingIntent Clouded et le certificat épinglé avant de renvoyer le fichier via ACTION_BACKGROUND_DEPOSIT (jeton à usage unique).",
                     code = autoRequestSnippet,
@@ -404,6 +446,11 @@ fun DeveloperGuideSheet(
                         Text(
                             text = "backup/[utilisateur]/[système]/[package_vérifié]/[unix_ts]-[app].[ext]",
                             style = MaterialTheme.typography.labelSmall,
+                        )
+                        Text(
+                            text = "Empreinte associée : [unix_ts]-[app].[ext].sha256 (64 caractères hexadécimaux, masquée de la liste des sauvegardes et supprimée automatiquement avec l'archive).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         HorizontalDivider(
                             modifier = Modifier.padding(vertical = 4.dp),

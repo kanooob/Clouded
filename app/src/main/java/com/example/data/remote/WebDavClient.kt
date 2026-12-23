@@ -175,6 +175,65 @@ class WebDavClient {
         }
     }
 
+    suspend fun uploadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        content: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
+            val putRequest = Request.Builder()
+                .url(targetUrl)
+                .put(content.toRequestBody(TEXT_PLAIN_MEDIA_TYPE))
+                .build()
+
+            client.newCall(putRequest).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec PUT empreinte (${response.code} ${response.message})")
+                }
+            }
+        }
+    }
+
+    suspend fun downloadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        maxBytes: Int = 256,
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val fileUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
+            val request = Request.Builder()
+                .url(fileUrl)
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (response.code == 404) return@runCatching null
+                if (!response.isSuccessful) {
+                    throw IOException("Échec GET empreinte (${response.code} ${response.message})")
+                }
+                val body = response.body ?: return@runCatching null
+                val contentLength = body.contentLength()
+                if (contentLength > maxBytes) return@runCatching null
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(maxBytes + 1)
+                    var offset = 0
+                    while (offset < buffer.size) {
+                        val read = input.read(buffer, offset, buffer.size - offset)
+                        if (read <= 0) break
+                        offset += read
+                    }
+                    if (offset == 0 || offset > maxBytes) return@runCatching null
+                    String(buffer, 0, offset, StandardCharsets.UTF_8)
+                }
+            }
+        }
+    }
+
     suspend fun listDirectory(
         settings: VaultSettings,
         remoteRelativeDir: String,
@@ -313,6 +372,34 @@ class WebDavClient {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful && response.code != 404) {
                     throw IOException("Échec DELETE (${response.code} ${response.message})")
+                }
+            }
+        }
+    }
+
+    suspend fun renameDirectory(
+        settings: VaultSettings,
+        oldRelativeDir: String,
+        newRelativeDir: String,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val config = validateAndResolve(settings)
+            val client = clientFor(config)
+            val sourceUrl = buildEndpointUrl(config.url, oldRelativeDir, isDirectory = true)
+            val destinationUrl = buildEndpointUrl(config.url, newRelativeDir, isDirectory = true)
+            val request = Request.Builder()
+                .url(sourceUrl)
+                .method("MOVE", EMPTY_BODY)
+                .header("Destination", destinationUrl)
+                .header("Overwrite", "F")
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                when (response.code) {
+                    404 -> false
+                    412 -> throw IOException("Le dossier de destination existe déjà sur le serveur.")
+                    in 200..299 -> true
+                    else -> throw IOException("Échec MOVE (${response.code} ${response.message})")
                 }
             }
         }
@@ -534,6 +621,7 @@ class WebDavClient {
     companion object {
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
+        private val TEXT_PLAIN_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
         private val PROPFIND_BODY = """

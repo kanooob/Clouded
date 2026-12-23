@@ -57,7 +57,6 @@ data class LinkedAppSummary(
 data class TransfersUiState(
     val allRecords: List<BackupRecord> = emptyList(),
     val records: List<BackupRecord> = emptyList(),
-    val recentActions: List<BackupRecord> = emptyList(),
     val linkedApps: List<LinkedAppSummary> = emptyList(),
     val policies: List<AppPolicyEntity> = emptyList(),
     val selectedFilter: TransferFilter = TransferFilter.ALL,
@@ -198,7 +197,6 @@ class TransfersViewModel(application: Application) : AndroidViewModel(applicatio
         TransfersUiState(
             allRecords = recordsByRecent,
             records = sorted,
-            recentActions = recordsByRecent.take(3),
             linkedApps = linkedApps,
             policies = policies,
             selectedFilter = params.filter,

@@ -42,6 +42,11 @@ object CloudedIntegrationPrompt {
              - `EXTRA_REQUEST_TOKEN` (le jeton reçu tel quel)
              - `EXTRA_STREAM` (URI `content://` de notre `FileProvider` avec `FLAG_GRANT_READ_URI_PERMISSION`)
              - `EXTRA_SHA256`, `EXTRA_APP_NAME`, `EXTRA_EXTENSION`, `EXTRA_SYSTEM = "android"`.
+        4. **Vérifier si la sauvegarde est à jour SANS télécharger le fichier complet** :
+           - Chaque archive déposée possède un petit fichier compagnon `<nom_du_fichier>.sha256` (64 caractères hex minuscules) stocké juste à côté.
+           - Pour vérifier rapidement l'état à jour sans rapatrier toute l'archive, lancer soit `ACTION_CONNECT`, soit `ACTION_FETCH` avec `EXTRA_LIST_ONLY = true` (et optionnellement `EXTRA_TARGET_FILENAME` pour cibler un fichier précis).
+           - Au retour `RESULT_OK`, lire `EXTRA_HAS_BACKUP`, `EXTRA_FILENAME`, `EXTRA_SHA256` (peut être null pour une ancienne sauvegarde sans empreinte), `EXTRA_SIZE_BYTES` et `EXTRA_TIMESTAMP_SECONDS`.
+           - Comparer `EXTRA_SHA256` en temps constant (insensible à la casse) avec le SHA-256 local : s'ils diffèrent ou si l'empreinte est absente, lancer un `ACTION_FETCH` normal (sans `EXTRA_LIST_ONLY`) pour télécharger le fichier.
 
         ### Contraintes de sécurité strictes (à respecter impérativement)
         - NE JAMAIS demander de permission de stockage large (`READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `READ_MEDIA_*`).
@@ -63,7 +68,7 @@ object CloudedIntegrationPrompt {
           - Protocole : `${BackupVaultContract.EXTRA_PROTOCOL_VERSION}` (Int = ${BackupVaultContract.PROTOCOL_VERSION})
           - Dépôt : `${BackupVaultContract.EXTRA_APP_NAME}`, `${BackupVaultContract.EXTRA_EXTENSION}`, `${BackupVaultContract.EXTRA_SYSTEM}`, `${BackupVaultContract.EXTRA_SHA256}`, `Intent.EXTRA_STREAM`
           - Fetch : `${BackupVaultContract.EXTRA_TARGET_FILENAME}`, `${BackupVaultContract.EXTRA_LIST_ONLY}` (Boolean), `${BackupVaultContract.EXTRA_INCLUDE_BACKUP_LIST}` (Boolean)
-          - Sorties : `${BackupVaultContract.EXTRA_CONNECTED}`, `${BackupVaultContract.EXTRA_HAS_BACKUP}`, `${BackupVaultContract.EXTRA_BACKUP_COUNT}`, `${BackupVaultContract.EXTRA_BACKUP_LIST}`, `${BackupVaultContract.EXTRA_FILENAME}`, `${BackupVaultContract.EXTRA_SIZE_BYTES}`, `${BackupVaultContract.EXTRA_TIMESTAMP_SECONDS}`, `${BackupVaultContract.EXTRA_CLOUDED_PACKAGE}`, `${BackupVaultContract.EXTRA_CLOUDED_CERT_SHA256}`
+          - Sorties : `${BackupVaultContract.EXTRA_CONNECTED}`, `${BackupVaultContract.EXTRA_HAS_BACKUP}`, `${BackupVaultContract.EXTRA_BACKUP_COUNT}`, `${BackupVaultContract.EXTRA_BACKUP_LIST}`, `${BackupVaultContract.EXTRA_FILENAME}`, `${BackupVaultContract.EXTRA_SHA256}` (renvoyé aussi avec `ACTION_CONNECT` et `EXTRA_LIST_ONLY = true`), `${BackupVaultContract.EXTRA_SIZE_BYTES}`, `${BackupVaultContract.EXTRA_TIMESTAMP_SECONDS}`, `${BackupVaultContract.EXTRA_CLOUDED_PACKAGE}`, `${BackupVaultContract.EXTRA_CLOUDED_CERT_SHA256}`
           - Demande / Réponse : `${BackupVaultContract.EXTRA_REQUEST_TOKEN}`, `${BackupVaultContract.EXTRA_REASON}`, `${BackupVaultContract.EXTRA_EXPIRES_AT_MILLIS}`, `${BackupVaultContract.EXTRA_CLOUDED_PROOF}`, `${BackupVaultContract.EXTRA_CALLER_PROOF}`
           - Erreurs : `${BackupVaultContract.EXTRA_ERROR_CODE}`, `${BackupVaultContract.EXTRA_ERROR}`
         - Codes d'erreur : `PROTOCOL_MISMATCH`, `CALLER_UNVERIFIED`, `UNSUPPORTED_ACTION`, `ACCESS_DENIED`, `SIGNATURE_MISMATCH`, `INVALID_URI`, `INTEGRITY_FAILED`, `BACKUP_NOT_FOUND`, `STORAGE_UNAVAILABLE`, `SIZE_LIMIT_EXCEEDED`, `INTERNAL_ERROR`.
@@ -108,5 +113,6 @@ object CloudedIntegrationPrompt {
         2. La vérification de restauration dès le premier lancement (avec gestion propre du cas `EXTRA_HAS_BACKUP == false` et du refus en mode strict).
         3. Une option dans les paramètres pour sauvegarder, restaurer et connecter Clouded.
         4. Le `CloudedBackupRequestReceiver` (avec `WorkManager` si la création d'archive peut être longue).
+        5. Une vérification légère d'état à jour par empreinte `EXTRA_SHA256` (`EXTRA_LIST_ONLY = true` ou `ACTION_CONNECT`) avant de télécharger une archive complète.
     """.trimIndent()
 }

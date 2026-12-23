@@ -152,6 +152,19 @@ object BackupPathSpec {
         return if (parts.size > 1) parts.dropLast(1) else emptyList()
     }
 
+    const val SIDECAR_SHA256_EXTENSION = ".sha256"
+    private val SHA256_HEX_REGEX = Regex("^[a-fA-F0-9]{64}$")
+
+    fun isSidecarFile(fileName: String?): Boolean =
+        fileName?.endsWith(SIDECAR_SHA256_EXTENSION, ignoreCase = true) == true
+
+    fun sidecarSha256Name(fileName: String): String = "$fileName$SIDECAR_SHA256_EXTENSION"
+
+    fun normalizeSha256Hex(raw: String?): String? {
+        val cleaned = raw?.trim().orEmpty()
+        return if (SHA256_HEX_REGEX.matches(cleaned)) cleaned.lowercase(Locale.ROOT) else null
+    }
+
     fun isSafeFileName(fileName: String?): Boolean {
         if (fileName.isNullOrBlank()) return false
         if (fileName.contains('/') || fileName.contains('\\')) return false

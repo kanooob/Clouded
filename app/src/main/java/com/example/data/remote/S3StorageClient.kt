@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import okio.source
 import org.xmlpull.v1.XmlPullParser
@@ -162,6 +163,72 @@ class S3StorageClient {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw IOException("Échec PUT S3 (${response.code} ${response.message})")
+                }
+            }
+        }
+    }
+
+    suspend fun uploadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        content: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseEndpoint = validateSettings(settings)
+            val key = objectKeyFor(settings, remoteRelativePath)
+            val url = buildObjectUrl(settings, baseEndpoint, key)
+            val payloadHash = sha256Hex(content)
+            val body = content.toRequestBody(TEXT_PLAIN_MEDIA_TYPE)
+            val request = signRequest(
+                settings = settings,
+                method = "PUT",
+                url = url,
+                body = body,
+                contentType = "text/plain; charset=utf-8",
+                payloadHash = payloadHash,
+            )
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec PUT empreinte S3 (${response.code} ${response.message})")
+                }
+            }
+        }
+    }
+
+    suspend fun downloadSmallText(
+        settings: VaultSettings,
+        remoteRelativePath: String,
+        maxBytes: Int = 256,
+    ): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseEndpoint = validateSettings(settings)
+            val key = objectKeyFor(settings, remoteRelativePath)
+            val url = buildObjectUrl(settings, baseEndpoint, key)
+            val request = signRequest(
+                settings = settings,
+                method = "GET",
+                url = url,
+                body = null,
+                contentType = null,
+                payloadHash = EMPTY_SHA256,
+            )
+            client.newCall(request).execute().use { response ->
+                if (response.code == 404) return@runCatching null
+                if (!response.isSuccessful) {
+                    throw IOException("Échec GET empreinte S3 (${response.code} ${response.message})")
+                }
+                val body = response.body ?: return@runCatching null
+                if (body.contentLength() > maxBytes) return@runCatching null
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(maxBytes + 1)
+                    var offset = 0
+                    while (offset < buffer.size) {
+                        val read = input.read(buffer, offset, buffer.size - offset)
+                        if (read <= 0) break
+                        offset += read
+                    }
+                    if (offset == 0 || offset > maxBytes) return@runCatching null
+                    String(buffer, 0, offset, StandardCharsets.UTF_8)
                 }
             }
         }
@@ -320,9 +387,113 @@ class S3StorageClient {
         }
     }
 
+    suspend fun renamePrefix(
+        settings: VaultSettings,
+        oldRelativePrefix: String,
+        newRelativePrefix: String,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseEndpoint = validateSettings(settings)
+            val oldFullPrefix = objectKeyFor(settings, oldRelativePrefix).let {
+                if (it.isNotEmpty() && !it.endsWith("/")) "$it/" else it
+            }
+            val newFullPrefix = objectKeyFor(settings, newRelativePrefix).let {
+                if (it.isNotEmpty() && !it.endsWith("/")) "$it/" else it
+            }
+            if (oldFullPrefix == newFullPrefix) return@runCatching false
+
+            val sourceKeys = listAllObjectKeys(settings, baseEndpoint, oldFullPrefix)
+            if (sourceKeys.isEmpty()) return@runCatching false
+
+            val existingDestKeys = listAllObjectKeys(settings, baseEndpoint, newFullPrefix)
+            if (existingDestKeys.isNotEmpty()) {
+                throw IOException("Le dossier de destination existe déjà sur S3.")
+            }
+
+            val bucket = settings.s3Bucket.trim().trim('/')
+            for (oldKey in sourceKeys) {
+                val suffix = oldKey.removePrefix(oldFullPrefix)
+                val newKey = "$newFullPrefix$suffix"
+                val encodedCopySource = "/$bucket/" + oldKey.split('/').joinToString("/") { awsEncode(it) }
+                val destUrl = buildObjectUrl(settings, baseEndpoint, newKey)
+                val copyRequest = signRequest(
+                    settings = settings,
+                    method = "PUT",
+                    url = destUrl,
+                    body = EMPTY_REQUEST_BODY,
+                    contentType = null,
+                    payloadHash = EMPTY_SHA256,
+                    extraHeaders = mapOf("x-amz-copy-source" to encodedCopySource),
+                )
+                client.newCall(copyRequest).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Échec copie S3 (${response.code} ${response.message})")
+                    }
+                }
+            }
+
+            for (oldKey in sourceKeys) {
+                val delUrl = buildObjectUrl(settings, baseEndpoint, oldKey)
+                val delRequest = signRequest(
+                    settings = settings,
+                    method = "DELETE",
+                    url = delUrl,
+                    body = null,
+                    contentType = null,
+                    payloadHash = EMPTY_SHA256,
+                )
+                client.newCall(delRequest).execute().use { response ->
+                    if (!response.isSuccessful && response.code != 404) {
+                        throw IOException("Échec suppression ancien objet S3 (${response.code} ${response.message})")
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    private fun listAllObjectKeys(
+        settings: VaultSettings,
+        baseEndpoint: HttpUrl,
+        fullPrefix: String,
+    ): List<String> {
+        val allKeys = mutableListOf<String>()
+        var continuationToken: String? = null
+        do {
+            val query = linkedMapOf(
+                "list-type" to "2",
+                "prefix" to fullPrefix,
+            )
+            if (!continuationToken.isNullOrBlank()) {
+                query["continuation-token"] = continuationToken
+            }
+            val url = buildObjectUrl(settings, baseEndpoint, "", query)
+            val request = signRequest(
+                settings = settings,
+                method = "GET",
+                url = url,
+                body = null,
+                contentType = null,
+                payloadHash = EMPTY_SHA256,
+            )
+            val page = client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Échec ListObjectsV2 S3 (${response.code} ${response.message})")
+                }
+                val xml = response.body?.string().orEmpty()
+                parseListObjectsXml(xml, fullPrefix)
+            }
+            allKeys.addAll(page.files.map { it.href })
+            continuationToken = if (page.isTruncated) page.nextContinuationToken else null
+        } while (!continuationToken.isNullOrBlank())
+        return allKeys
+    }
+
     data class S3ListResult(
         val folders: List<String>,
         val files: List<WebDavResource>,
+        val isTruncated: Boolean = false,
+        val nextContinuationToken: String? = null,
     )
 
     internal fun parseListObjectsXml(xml: String, fullPrefix: String): S3ListResult {
@@ -346,6 +517,9 @@ class S3StorageClient {
         var size = 0L
         var lastModified: String? = null
         var prefixValue = ""
+        var isTruncated = false
+        var truncatedText = ""
+        var nextContinuationToken = ""
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -362,7 +536,7 @@ class S3StorageClient {
                             inCommonPrefix = true
                             prefixValue = ""
                         }
-                        "key", "size", "lastmodified", "prefix" -> {
+                        "key", "size", "lastmodified", "prefix", "istruncated", "nextcontinuationtoken" -> {
                             currentTag = parser.name?.lowercase()
                         }
                     }
@@ -378,6 +552,11 @@ class S3StorageClient {
                             }
                         } else if (inCommonPrefix && currentTag == "prefix") {
                             prefixValue += text
+                        } else {
+                            when (currentTag) {
+                                "istruncated" -> truncatedText += text
+                                "nextcontinuationtoken" -> nextContinuationToken += text
+                            }
                         }
                     }
                 }
@@ -387,6 +566,7 @@ class S3StorageClient {
                         currentTag = null
                     }
                     when (name) {
+                        "istruncated" -> isTruncated = truncatedText.equals("true", ignoreCase = true)
                         "contents" -> {
                             inContents = false
                             val stripped = key.removePrefix(fullPrefix)
@@ -415,7 +595,12 @@ class S3StorageClient {
             }
             event = parser.next()
         }
-        return S3ListResult(folders.toList(), files)
+        return S3ListResult(
+            folders = folders.toList(),
+            files = files,
+            isTruncated = isTruncated,
+            nextContinuationToken = nextContinuationToken.ifBlank { null },
+        )
     }
 
     private fun signRequest(
@@ -425,6 +610,7 @@ class S3StorageClient {
         body: RequestBody?,
         contentType: String?,
         payloadHash: String,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): Request {
         val now = Date()
         val amzDate = amzDateFormat().format(now)
@@ -446,6 +632,9 @@ class S3StorageClient {
         canonicalHeadersMap["x-amz-date"] = amzDate
         if (!contentType.isNullOrBlank()) {
             canonicalHeadersMap["content-type"] = contentType
+        }
+        extraHeaders.forEach { (key, value) ->
+            canonicalHeadersMap[key.lowercase(Locale.ROOT)] = value.trim()
         }
 
         val canonicalHeaders = canonicalHeadersMap.entries.joinToString("") { (k, v) ->
@@ -496,6 +685,9 @@ class S3StorageClient {
 
         if (!contentType.isNullOrBlank()) {
             requestBuilder.header("Content-Type", contentType)
+        }
+        extraHeaders.forEach { (key, value) ->
+            requestBuilder.header(key, value)
         }
         return requestBuilder.build()
     }
@@ -572,5 +764,11 @@ class S3StorageClient {
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        private val TEXT_PLAIN_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
+        private val EMPTY_REQUEST_BODY: RequestBody = object : RequestBody() {
+            override fun contentType(): MediaType? = null
+            override fun contentLength(): Long = 0L
+            override fun writeTo(sink: BufferedSink) = Unit
+        }
     }
 }

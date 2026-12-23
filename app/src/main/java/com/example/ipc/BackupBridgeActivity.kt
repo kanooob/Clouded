@@ -214,7 +214,7 @@ class BackupBridgeActivity : ComponentActivity() {
         BackupVaultContract.ACTION_DEPOSIT -> "Envoi d'une sauvegarde vers le coffre"
         BackupVaultContract.ACTION_FETCH -> {
             if (intent?.getBooleanExtra(BackupVaultContract.EXTRA_LIST_ONLY, false) == true) {
-                "Consultation de la liste de ses sauvegardes"
+                "Vérification des sauvegardes (liste et empreinte SHA-256)"
             } else {
                 "Restauration d'une sauvegarde (démarrage / sync)"
             }
@@ -238,12 +238,27 @@ class BackupBridgeActivity : ComponentActivity() {
         val repo = (application as CloudedApplication).container.backupRepository
         val extraSystem = intent.getStringExtra(BackupVaultContract.EXTRA_SYSTEM)
         val backups = repo.listRemoteFilesForPackage(callerPackage, extraSystem).getOrDefault(emptyList())
+        val latestFingerprint = if (backups.isNotEmpty()) {
+            repo.resolveBackupFingerprint(
+                callingPackage = callerPackage,
+                extraSystem = extraSystem,
+                availableFiles = backups,
+            ).getOrNull()
+        } else {
+            null
+        }
 
         val resultIntent = Intent().apply {
             putCommonSuccessExtras()
             putExtra(BackupVaultContract.EXTRA_CONNECTED, true)
             putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, backups.isNotEmpty())
             putExtra(BackupVaultContract.EXTRA_BACKUP_COUNT, backups.size)
+            latestFingerprint?.let { fp ->
+                putExtra(BackupVaultContract.EXTRA_FILENAME, fp.fileName)
+                fp.sha256?.let { putExtra(BackupVaultContract.EXTRA_SHA256, it) }
+                putExtra(BackupVaultContract.EXTRA_SIZE_BYTES, fp.sizeBytes)
+                putExtra(BackupVaultContract.EXTRA_TIMESTAMP_SECONDS, fp.timestampSeconds)
+            }
         }
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
@@ -307,15 +322,38 @@ class BackupBridgeActivity : ComponentActivity() {
         val listOnly = intent.getBooleanExtra(BackupVaultContract.EXTRA_LIST_ONLY, false)
         val includeList = intent.getBooleanExtra(BackupVaultContract.EXTRA_INCLUDE_BACKUP_LIST, false)
 
+        val targetFilename = intent.getStringExtra(BackupVaultContract.EXTRA_TARGET_FILENAME)
         if (listOnly) {
             val listResult = repo.listRemoteFilesForPackage(callerPackage, extraSystem)
             if (listResult.isSuccess) {
-                val names = ArrayList(listResult.getOrThrow().map { it.name })
+                val files = listResult.getOrThrow()
+                val names = ArrayList(files.map { it.name })
+                val fingerprint = if (files.isNotEmpty()) {
+                    repo.resolveBackupFingerprint(
+                        callingPackage = callerPackage,
+                        extraSystem = extraSystem,
+                        targetFilename = targetFilename,
+                        availableFiles = files,
+                    ).getOrNull()
+                } else {
+                    null
+                }
+                val hasMatchingBackup = if (!targetFilename.isNullOrBlank()) {
+                    fingerprint != null
+                } else {
+                    names.isNotEmpty()
+                }
                 val resultIntent = Intent().apply {
                     putCommonSuccessExtras()
-                    putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, names.isNotEmpty())
+                    putExtra(BackupVaultContract.EXTRA_HAS_BACKUP, hasMatchingBackup)
                     putExtra(BackupVaultContract.EXTRA_BACKUP_COUNT, names.size)
                     putStringArrayListExtra(BackupVaultContract.EXTRA_BACKUP_LIST, names)
+                    fingerprint?.let { fp ->
+                        putExtra(BackupVaultContract.EXTRA_FILENAME, fp.fileName)
+                        fp.sha256?.let { putExtra(BackupVaultContract.EXTRA_SHA256, it) }
+                        putExtra(BackupVaultContract.EXTRA_SIZE_BYTES, fp.sizeBytes)
+                        putExtra(BackupVaultContract.EXTRA_TIMESTAMP_SECONDS, fp.timestampSeconds)
+                    }
                 }
                 setResult(Activity.RESULT_OK, resultIntent)
                 finish()
@@ -327,8 +365,6 @@ class BackupBridgeActivity : ComponentActivity() {
             }
             return
         }
-
-        val targetFilename = intent.getStringExtra(BackupVaultContract.EXTRA_TARGET_FILENAME)
         val fetchResult = repo.fetchRemoteBackupForPackage(
             callingPackage = callerPackage,
             extraSystem = extraSystem,

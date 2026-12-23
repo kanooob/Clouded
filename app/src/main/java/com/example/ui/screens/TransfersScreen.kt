@@ -58,7 +58,6 @@ import com.example.ui.components.ActionHistorySheet
 import com.example.ui.components.AppBackupsSheet
 import com.example.ui.components.JsonExportSheet
 import com.example.ui.components.LinkedAppRow
-import com.example.ui.components.RecentActionRow
 import com.example.ui.components.SendBackupSheet
 import com.example.ui.components.StorageSwitcherSheet
 import com.example.ui.components.VaultSummaryCard
@@ -197,72 +196,7 @@ fun TransfersScreen(
                     )
                 }
 
-                // 2. Recent actions at the top (compact preview + Historique button)
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Dernières actions",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            if (uiState.allRecords.isNotEmpty()) {
-                                TextButton(
-                                    onClick = { showHistorySheet = true },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("recent_actions_see_all_button"),
-                                ) {
-                                    Text("Voir tout")
-                                }
-                            }
-                        }
-
-                        if (uiState.recentActions.isEmpty()) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-                                color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    text = "Aucune action récente. Les dépôts et restaurations apparaîtront ici.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(16.dp),
-                                )
-                            }
-                        } else {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
-                                color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column {
-                                    uiState.recentActions.forEachIndexed { index, record ->
-                                        if (index > 0) {
-                                            HorizontalDivider(
-                                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-                                                modifier = Modifier.padding(horizontal = 14.dp),
-                                            )
-                                        }
-                                        RecentActionRow(
-                                            record = record,
-                                            onClick = { selectedAppPackage = record.callingPackage },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Linked applications list with real app icon & name
+                // 2. Linked applications list with real app icon & name
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
