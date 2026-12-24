@@ -68,6 +68,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -268,6 +270,7 @@ fun OnboardingScreen(
                                 onS3RegionChange = viewModel::updateS3Region,
                                 onS3AccessKeyChange = viewModel::updateS3AccessKey,
                                 onS3SecretKeyChange = viewModel::updateS3SecretKey,
+                                onS3SessionTokenChange = viewModel::updateS3SessionToken,
                                 onS3PrefixChange = viewModel::updateS3Prefix,
                                 onS3ForcePathStyleChange = viewModel::updateS3ForcePathStyle,
                                 onWifiOnlyChange = viewModel::updateWifiOnly,
@@ -569,6 +572,7 @@ private fun StorageSetupStep(
     onS3RegionChange: (String) -> Unit,
     onS3AccessKeyChange: (String) -> Unit,
     onS3SecretKeyChange: (String) -> Unit,
+    onS3SessionTokenChange: (String) -> Unit,
     onS3PrefixChange: (String) -> Unit,
     onS3ForcePathStyleChange: (Boolean) -> Unit,
     onWifiOnlyChange: (Boolean) -> Unit,
@@ -758,7 +762,7 @@ private fun StorageSetupStep(
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
-                            Text("Tester la connexion")
+                            Text(stringResource(R.string.action_test_connection))
                         }
                         OnboardingConnectionFeedback(testState)
                     }
@@ -824,7 +828,6 @@ private fun StorageSetupStep(
                         onPasswordChange = onSmbPasswordChange,
                         onTestConnection = onTestConnection,
                         onSave = onTestConnection,
-                        onAllowInsecureLocalHttpChange = onAllowInsecureLocalHttpChange,
                     )
                     OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
                     OnboardingConnectionFeedback(testState)
@@ -862,6 +865,8 @@ private fun StorageSetupStep(
                         onForcePathStyleChange = onS3ForcePathStyleChange,
                         onTestConnection = onTestConnection,
                         onSave = onTestConnection,
+                        onAllowInsecureLocalHttpChange = onAllowInsecureLocalHttpChange,
+                        onSessionTokenChange = onS3SessionTokenChange,
                     )
                     OnboardingWifiSwitch(checked = draft.wifiOnly, onCheckedChange = onWifiOnlyChange)
                     OnboardingConnectionFeedback(testState)

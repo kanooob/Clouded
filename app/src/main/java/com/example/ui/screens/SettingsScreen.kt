@@ -88,6 +88,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -97,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
+import com.example.R
 import com.example.data.local.AppApprovalStatus
 import com.example.data.local.AppPolicyEntity
 import com.example.data.local.BackupScheduleFrequency
@@ -188,7 +190,7 @@ fun SettingsScreen(
                 title = {
                     Column {
                         Text(
-                            text = "Configuration",
+                            text = stringResource(R.string.settings_title),
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
@@ -269,6 +271,40 @@ fun SettingsScreen(
                         onClearError = viewModel::clearEncryptionError,
                         onCopyFeedback = viewModel::showFeedback,
                     )
+                }
+
+                item {
+                    SectionCard(
+                        icon = Icons.Rounded.Lock,
+                        title = stringResource(R.string.settings_app_lock_title),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = stringResource(R.string.settings_app_lock_method),
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    text = if (draft.appLockEnabled) {
+                                        stringResource(R.string.settings_app_lock_enabled_desc)
+                                    } else {
+                                        stringResource(R.string.settings_app_lock_disabled_desc)
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = draft.appLockEnabled,
+                                onCheckedChange = viewModel::updateAppLockEnabled,
+                                modifier = Modifier.testTag("settings_app_lock_switch"),
+                            )
+                        }
+                    }
                 }
 
                 item {
@@ -615,7 +651,6 @@ fun SettingsScreen(
                                     onPasswordChange = viewModel::updateSmbPassword,
                                     onTestConnection = viewModel::testConnection,
                                     onSave = viewModel::saveSettings,
-                                    onAllowInsecureLocalHttpChange = viewModel::updateAllowInsecureLocalHttp,
                                 )
                                 ConnectionStatusFeedback(testState = testState)
                             }
@@ -661,6 +696,8 @@ fun SettingsScreen(
                                     onForcePathStyleChange = viewModel::updateS3ForcePathStyle,
                                     onTestConnection = viewModel::testConnection,
                                     onSave = viewModel::saveSettings,
+                                    onAllowInsecureLocalHttpChange = viewModel::updateAllowInsecureLocalHttp,
+                                    onSessionTokenChange = viewModel::updateS3SessionToken,
                                 )
                                 ConnectionStatusFeedback(testState = testState)
                             }
@@ -771,7 +808,7 @@ fun SettingsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                 }
-                                Text("Tester la connexion")
+                                Text(stringResource(R.string.action_test_connection))
                             }
 
                             Button(
@@ -787,7 +824,7 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Enregistrer")
+                                Text(stringResource(R.string.action_save))
                             }
                         }
 

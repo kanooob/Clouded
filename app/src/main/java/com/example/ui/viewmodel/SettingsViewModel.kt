@@ -413,6 +413,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _connectionTest.value = ConnectionTestState.Idle
     }
 
+    fun updateS3SessionToken(value: String) {
+        _draftSettings.value = _draftSettings.value.copy(s3SessionToken = value)
+        _connectionTest.value = ConnectionTestState.Idle
+    }
+
     fun updateS3Prefix(value: String) {
         _draftSettings.value = _draftSettings.value.copy(s3Prefix = value)
         _connectionTest.value = ConnectionTestState.Idle
@@ -434,6 +439,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun updateAllowInsecureLocalHttp(allow: Boolean) {
         persistKeepingSavedVaultUser(_draftSettings.value.copy(allowInsecureLocalHttp = allow))
         _connectionTest.value = ConnectionTestState.Idle
+    }
+
+    fun updateAppLockEnabled(enabled: Boolean) {
+        val app = getApplication<CloudedApplication>()
+        if (enabled && !com.example.ui.components.AppLockHelper.canAuthenticate(app)) {
+            _savedConfirmation.value = "Configurez d'abord une biométrie ou un code/PIN dans les paramètres Android."
+            return
+        }
+        persistKeepingSavedVaultUser(_draftSettings.value.copy(appLockEnabled = enabled))
+        _savedConfirmation.value = if (enabled) {
+            "Verrouillage de l'application activé (biométrie / PIN)."
+        } else {
+            "Verrouillage de l'application désactivé."
+        }
     }
 
     fun updateDefaultScheduleFrequency(frequency: com.example.data.local.BackupScheduleFrequency) {
@@ -481,36 +500,36 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     suspend fun listRemoteSubdirectories(path: String): Result<List<String>> {
-        val safeDraft = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
-        settingsRepo.updateSettings(safeDraft)
-        val saved = settingsRepo.currentSettings()
-        return backupRepo.listRemoteSubdirectories(saved, path)
+        val safeDraft = _draftSettings.value.copy(
+            vaultUser = _savedVaultUser.value,
+            backupFolder = BackupPathSpec.sanitizeBackupFolder(_draftSettings.value.backupFolder),
+        )
+        return backupRepo.listRemoteSubdirectories(safeDraft, path)
     }
 
     suspend fun createRemoteDirectory(path: String): Result<Unit> {
-        val safeDraft = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
-        settingsRepo.updateSettings(safeDraft)
-        val saved = settingsRepo.currentSettings()
-        return backupRepo.createRemoteDirectory(saved, path)
+        val safeDraft = _draftSettings.value.copy(
+            vaultUser = _savedVaultUser.value,
+            backupFolder = BackupPathSpec.sanitizeBackupFolder(_draftSettings.value.backupFolder),
+        )
+        return backupRepo.createRemoteDirectory(safeDraft, path)
     }
 
     fun testConnection() {
-        val safeDraft = _draftSettings.value.copy(vaultUser = _savedVaultUser.value)
-        settingsRepo.updateSettings(safeDraft)
-        _draftSettings.value = _draftSettings.value.copy(
-            backupFolder = settingsRepo.currentSettings().backupFolder,
+        val safeDraft = _draftSettings.value.copy(
+            vaultUser = _savedVaultUser.value,
+            backupFolder = BackupPathSpec.sanitizeBackupFolder(_draftSettings.value.backupFolder),
         )
 
         viewModelScope.launch {
             _connectionTest.value = ConnectionTestState.Testing
-            val saved = settingsRepo.currentSettings()
-            val result = when (saved.storageMode) {
-                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.verifyStorage(saved)
+            val result = when (safeDraft.storageMode) {
+                StorageMode.LOCAL, StorageMode.SAF_FOLDER -> localVaultStorage.verifyStorage(safeDraft)
                 StorageMode.WEBDAV, StorageMode.NEXTCLOUD, StorageMode.OWNCLOUD ->
-                    webDavClient.testConnection(saved)
-                StorageMode.SMB -> smbStorageClient.testConnection(saved)
-                StorageMode.NFS -> nfsStorageClient.testConnection(saved)
-                StorageMode.S3_COMPATIBLE -> s3StorageClient.testConnection(saved)
+                    webDavClient.testConnection(safeDraft)
+                StorageMode.SMB -> smbStorageClient.testConnection(safeDraft)
+                StorageMode.NFS -> nfsStorageClient.testConnection(safeDraft)
+                StorageMode.S3_COMPATIBLE -> s3StorageClient.testConnection(safeDraft)
             }
             _connectionTest.value = if (result.isSuccess) {
                 ConnectionTestState.Success(result.getOrThrow())
@@ -528,6 +547,22 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 packageName = policy.packageName,
                 appLabel = policy.appLabel,
                 status = newStatus,
+            )
+        }
+    }
+
+    fun updateAppScopes(
+        policy: AppPolicyEntity,
+        allowDeposit: Boolean,
+        allowRestore: Boolean,
+        allowSchedule: Boolean,
+    ) {
+        viewModelScope.launch {
+            backupRepo.updateAppScopes(
+                packageName = policy.packageName,
+                allowDeposit = allowDeposit,
+                allowRestore = allowRestore,
+                allowSchedule = allowSchedule,
             )
         }
     }

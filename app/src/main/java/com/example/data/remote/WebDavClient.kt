@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Authenticator
 import okhttp3.Credentials
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -89,6 +90,57 @@ class WebDavClient {
         return config
     }
 
+    internal fun executeWithSafeRedirects(
+        client: OkHttpClient,
+        initialRequest: Request,
+        maxHops: Int = MAX_REDIRECT_HOPS,
+    ): Response {
+        var currentRequest = initialRequest
+        var hops = 0
+        while (true) {
+            val response = client.newCall(currentRequest).execute()
+            val code = response.code
+            if (code !in REDIRECT_CODES) {
+                return response
+            }
+            val location = response.header("Location")
+            if (location.isNullOrBlank()) {
+                return response
+            }
+            if (hops >= maxHops) {
+                response.close()
+                throw IOException("Trop de redirections WebDAV (max $maxHops).")
+            }
+            val nextUrl = resolveSafeRedirectUrl(currentRequest.url, location)
+                ?: run {
+                    response.close()
+                    throw IOException("URL de redirection WebDAV invalide : $location")
+                }
+            response.close()
+
+            val nextBuilder = currentRequest.newBuilder().url(nextUrl)
+            if (!shouldKeepAuthorization(currentRequest.url, nextUrl)) {
+                nextBuilder.removeHeader("Authorization")
+            }
+            currentRequest.header("Destination")?.let { dest ->
+                dest.toHttpUrlOrNull()?.let { destUrl ->
+                    if (currentRequest.url.scheme.equals("http", ignoreCase = true) &&
+                        nextUrl.scheme.equals("https", ignoreCase = true) &&
+                        destUrl.host.equals(nextUrl.host, ignoreCase = true)
+                    ) {
+                        val upgradedDest = destUrl.newBuilder().scheme("https").port(nextUrl.port).build()
+                        nextBuilder.header("Destination", upgradedDest.toString())
+                    }
+                }
+            }
+            if (code == 303 && currentRequest.method != "GET" && currentRequest.method != "HEAD") {
+                nextBuilder.method("GET", null)
+            }
+            currentRequest = nextBuilder.build()
+            hops++
+        }
+    }
+
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val config = validateAndResolve(settings)
@@ -100,15 +152,39 @@ class WebDavClient {
                 .header("Depth", "0")
                 .build()
 
-            client.newCall(propfindRequest).execute().use { response ->
+            executeWithSafeRedirects(client, propfindRequest).use { response ->
                 if (!response.isSuccessful && response.code != 207) {
                     throw IOException("Échec de connexion ${settings.storageMode.shortLabel} (${response.code} ${response.message})")
                 }
             }
 
-            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
-            ensureDirectoryHierarchyInternal(client, config.url, folderSegments)
-            "Connexion ${settings.storageMode.shortLabel} réussie · dossier ${settings.effectiveBackupFolder}/ vérifié."
+            val probeName = ".clouded_probe_${UUID.randomUUID().toString().take(8)}.tmp"
+            val probeUrl = buildEndpointUrl(config.url, probeName, isDirectory = false)
+            try {
+                val putProbe = Request.Builder()
+                    .url(probeUrl)
+                    .put("clouded-probe".toRequestBody(TEXT_PLAIN_MEDIA_TYPE))
+                    .build()
+                executeWithSafeRedirects(client, putProbe).use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Échec test d'écriture ${settings.storageMode.shortLabel} (${response.code} ${response.message})")
+                    }
+                }
+                val delProbe = Request.Builder()
+                    .url(probeUrl)
+                    .delete()
+                    .build()
+                executeWithSafeRedirects(client, delProbe).use { response ->
+                    if (!response.isSuccessful && response.code != 404) {
+                        throw IOException("Échec test de suppression ${settings.storageMode.shortLabel} (${response.code} ${response.message})")
+                    }
+                }
+            } finally {
+                runCatching {
+                    executeWithSafeRedirects(client, Request.Builder().url(probeUrl).delete().build()).close()
+                }
+            }
+            "Connexion ${settings.storageMode.shortLabel} réussie (lecture, écriture et suppression vérifiées)."
         }
     }
 
@@ -139,9 +215,9 @@ class WebDavClient {
                 .method("MKCOL", EMPTY_BODY)
                 .build()
 
-            client.newCall(mkcolRequest).execute().use { response ->
+            executeWithSafeRedirects(client, mkcolRequest).use { response ->
                 val code = response.code
-                val ok = code in listOf(200, 201, 204, 301, 302, 405)
+                val ok = code in listOf(200, 201, 204, 405)
                 if (!ok) {
                     throw IOException("MKCOL échoué sur $cumulative ($code ${response.message})")
                 }
@@ -170,7 +246,7 @@ class WebDavClient {
                     .url(tempUrl)
                     .put(streamingBody)
                     .build()
-                client.newCall(putRequest).execute().use { response ->
+                executeWithSafeRedirects(client, putRequest).use { response ->
                     if (!response.isSuccessful) {
                         throw IOException("Échec PUT temporaire (${response.code} ${response.message})")
                     }
@@ -178,7 +254,7 @@ class WebDavClient {
                 moveFileAtomically(client, tempUrl, targetUrl)
             } catch (e: Exception) {
                 runCatching {
-                    client.newCall(Request.Builder().url(tempUrl).delete().build()).execute().close()
+                    executeWithSafeRedirects(client, Request.Builder().url(tempUrl).delete().build()).close()
                 }
                 throw e
             }
@@ -202,7 +278,7 @@ class WebDavClient {
                     .url(tempUrl)
                     .put(content.toRequestBody(TEXT_PLAIN_MEDIA_TYPE))
                     .build()
-                client.newCall(putRequest).execute().use { response ->
+                executeWithSafeRedirects(client, putRequest).use { response ->
                     if (!response.isSuccessful) {
                         throw IOException("Échec PUT métadonnée temporaire (${response.code} ${response.message})")
                     }
@@ -210,7 +286,7 @@ class WebDavClient {
                 moveFileAtomically(client, tempUrl, targetUrl)
             } catch (e: Exception) {
                 runCatching {
-                    client.newCall(Request.Builder().url(tempUrl).delete().build()).execute().close()
+                    executeWithSafeRedirects(client, Request.Builder().url(tempUrl).delete().build()).close()
                 }
                 throw e
             }
@@ -229,7 +305,7 @@ class WebDavClient {
                 .url(targetUrl)
                 .head()
                 .build()
-            client.newCall(headRequest).execute().use { response ->
+            executeWithSafeRedirects(client, headRequest).use { response ->
                 if (!response.isSuccessful) {
                     throw IOException("Échec HEAD (${response.code} ${response.message})")
                 }
@@ -253,7 +329,7 @@ class WebDavClient {
             .header("Destination", targetUrl)
             .header("Overwrite", "T")
             .build()
-        client.newCall(moveRequest).execute().use { response ->
+        executeWithSafeRedirects(client, moveRequest).use { response ->
             if (!response.isSuccessful) {
                 throw IOException("Échec MOVE atomique (${response.code} ${response.message})")
             }
@@ -274,7 +350,7 @@ class WebDavClient {
                 .get()
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            executeWithSafeRedirects(client, request).use { response ->
                 if (response.code == 404) return@runCatching null
                 if (!response.isSuccessful) {
                     throw IOException("Échec GET empreinte (${response.code} ${response.message})")
@@ -311,7 +387,7 @@ class WebDavClient {
                 .header("Depth", "1")
                 .build()
 
-            client.newCall(propfindRequest).execute().use { response ->
+            executeWithSafeRedirects(client, propfindRequest).use { response ->
                 if (response.code == 404) {
                     return@runCatching emptyList()
                 }
@@ -354,7 +430,7 @@ class WebDavClient {
                 .build()
 
             var totalBytes = 0L
-            client.newCall(request).execute().use { response ->
+            executeWithSafeRedirects(client, request).use { response ->
                 if (!response.isSuccessful) {
                     throw IOException("Échec GET (${response.code} ${response.message})")
                 }
@@ -399,7 +475,7 @@ class WebDavClient {
                 .build()
 
             var totalBytes = 0L
-            client.newCall(request).execute().use { response ->
+            executeWithSafeRedirects(client, request).use { response ->
                 if (!response.isSuccessful) {
                     throw IOException("Échec GET (${response.code} ${response.message})")
                 }
@@ -432,7 +508,7 @@ class WebDavClient {
                 .delete()
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            executeWithSafeRedirects(client, request).use { response ->
                 if (!response.isSuccessful && response.code != 404) {
                     throw IOException("Échec DELETE (${response.code} ${response.message})")
                 }
@@ -457,7 +533,7 @@ class WebDavClient {
                 .header("Overwrite", "F")
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            executeWithSafeRedirects(client, request).use { response ->
                 when (response.code) {
                     404 -> false
                     412 -> throw IOException("Le dossier de destination existe déjà sur le serveur.")
@@ -683,6 +759,8 @@ class WebDavClient {
 
     companion object {
         private const val STREAM_BUFFER_BYTES = 64 * 1024
+        private const val MAX_REDIRECT_HOPS = 5
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
         private val TEXT_PLAIN_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
@@ -698,5 +776,35 @@ class WebDavClient {
                 </d:prop>
             </d:propfind>
         """.trimIndent()
+
+        /**
+         * Résout une redirection WebDAV en autorisant uniquement :
+         * - la mise à niveau http -> https
+         * - les redirections de même schéma (http->http ou https->https)
+         * Tout downgrade https -> http est refusé avec SecurityException.
+         */
+        internal fun resolveSafeRedirectUrl(currentUrl: HttpUrl, location: String?): HttpUrl? {
+            if (location.isNullOrBlank()) return null
+            val target = currentUrl.resolve(location.trim()) ?: return null
+            if (currentUrl.scheme.equals("https", ignoreCase = true) &&
+                target.scheme.equals("http", ignoreCase = true)
+            ) {
+                throw SecurityException("Redirection non sécurisée refusée (downgrade HTTPS → HTTP vers ${target.host}).")
+            }
+            if (!target.scheme.equals("https", ignoreCase = true) &&
+                !target.scheme.equals("http", ignoreCase = true)
+            ) {
+                throw SecurityException("Schéma de redirection non supporté : ${target.scheme}")
+            }
+            return target
+        }
+
+        internal fun shouldKeepAuthorization(from: HttpUrl, to: HttpUrl): Boolean {
+            if (!from.host.equals(to.host, ignoreCase = true)) return false
+            if (from.port == to.port && from.scheme.equals(to.scheme, ignoreCase = true)) return true
+            // Autorise la conservation lors d'une montée http -> https sur le même hôte
+            return from.scheme.equals("http", ignoreCase = true) &&
+                to.scheme.equals("https", ignoreCase = true)
+        }
     }
 }

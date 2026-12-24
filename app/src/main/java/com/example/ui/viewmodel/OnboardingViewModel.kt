@@ -256,6 +256,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    fun updateS3SessionToken(value: String) {
+        _uiState.value = _uiState.value.copy(
+            draft = _uiState.value.draft.copy(s3SessionToken = value),
+            connectionTest = ConnectionTestState.Idle,
+        )
+    }
+
     fun updateS3Prefix(value: String) {
         _uiState.value = _uiState.value.copy(
             draft = _uiState.value.draft.copy(s3Prefix = value),

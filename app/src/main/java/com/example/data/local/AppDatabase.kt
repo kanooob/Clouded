@@ -37,8 +37,8 @@ class Converters {
 
 @Database(
     entities = [BackupRecord::class, AppPolicyEntity::class],
-    version = 4,
-    exportSchema = false,
+    version = 5,
+    exportSchema = true,
 )
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {

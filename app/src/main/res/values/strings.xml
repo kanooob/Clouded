@@ -20,4 +20,8 @@
     <string name="action_delete">Supprimer</string>
     <string name="action_allow">Autoriser</string>
     <string name="action_deny">Refuser</string>
+    <string name="settings_app_lock_title">Verrouillage de l\'application</string>
+    <string name="settings_app_lock_method">Biométrie ou code/PIN</string>
+    <string name="settings_app_lock_enabled_desc">Authentification requise à chaque ouverture de Clouded.</string>
+    <string name="settings_app_lock_disabled_desc">Optionnel : protégez l\'accès aux réglages et au coffre avec la biométrie ou le PIN de l\'appareil.</string>
 </resources>

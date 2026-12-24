@@ -112,9 +112,30 @@ class SmbStorageClient {
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             withShare(settings) { share ->
-                val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
-                ensureDirectories(share, folderSegments)
-                "Partage SMB //${settings.smbHost}/${settings.smbShare} accessible · dossier ${settings.effectiveBackupFolder}/ vérifié."
+                val probeName = ".clouded_probe_${UUID.randomUUID().toString().take(8)}.tmp"
+                try {
+                    val file = share.openFile(
+                        probeName,
+                        EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null,
+                    )
+                    file.use { remoteFile ->
+                        remoteFile.outputStream.use { dst ->
+                            dst.write("clouded-probe".toByteArray(StandardCharsets.UTF_8))
+                            dst.flush()
+                        }
+                    }
+                    if (!share.fileExists(probeName)) {
+                        throw IOException("Écriture de test non confirmée sur le partage SMB.")
+                    }
+                    share.rm(probeName)
+                } finally {
+                    runCatching { if (share.fileExists(probeName)) share.rm(probeName) }
+                }
+                "Partage SMB //${settings.smbHost}/${settings.smbShare} accessible (lecture, écriture et suppression vérifiées)."
             }
         }
     }

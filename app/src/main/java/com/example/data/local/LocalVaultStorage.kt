@@ -42,25 +42,45 @@ class LocalVaultStorage(
 
     suspend fun verifyStorage(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
+            val probeName = ".clouded_probe_${UUID.randomUUID().toString().take(8)}.tmp"
             if (settings.storageMode == StorageMode.SAF_FOLDER) {
                 val treeUri = parseTreeUri(settings)
                     ?: throw IOException("Aucun dossier externe n'a encore été sélectionné.")
-                var currentDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                for (segment in folderSegments) {
-                    currentDocId = ensureTreeDirectory(treeUri, currentDocId, segment)
-                        ?: throw IOException("Impossible d'accéder ou de créer le dossier ${settings.effectiveBackupFolder}/ dans le répertoire choisi.")
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                val probeUri = DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parentUri,
+                    "text/plain",
+                    probeName,
+                ) ?: throw IOException("Impossible de créer un fichier de test dans le dossier sélectionné.")
+                try {
+                    val out = context.contentResolver.openOutputStream(probeUri, "w")
+                        ?: throw IOException("Impossible d'écrire dans le dossier sélectionné.")
+                    out.use { dst ->
+                        dst.write("clouded-probe".toByteArray(StandardCharsets.UTF_8))
+                        dst.flush()
+                    }
+                    val deleted = DocumentsContract.deleteDocument(context.contentResolver, probeUri)
+                    if (!deleted) {
+                        throw IOException("Impossible de supprimer le fichier de test dans le dossier sélectionné.")
+                    }
+                } finally {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, probeUri) }
                 }
-                "Dossier externe prêt (${getDisplayLocation(settings)} · ${settings.effectiveBackupFolder}/)."
+                "Dossier externe prêt (${getDisplayLocation(settings)} · lecture, écriture et suppression vérifiées)."
             } else {
-                val backupDir = resolveConfinedFile(
-                    internalVaultRoot(),
-                    folderSegments.joinToString("/"),
-                ).apply { mkdirs() }
-                if (!backupDir.exists() || !backupDir.canWrite()) {
-                    throw IOException("Impossible d'écrire dans le stockage interne de Clouded.")
+                val rootDir = internalVaultRoot()
+                val probeFile = File(rootDir, probeName)
+                try {
+                    probeFile.writeText("clouded-probe", StandardCharsets.UTF_8)
+                    if (!probeFile.exists() || !probeFile.delete()) {
+                        throw IOException("Impossible d'écrire/supprimer dans le stockage interne de Clouded.")
+                    }
+                } finally {
+                    runCatching { if (probeFile.exists()) probeFile.delete() }
                 }
-                val usableMb = backupDir.usableSpace / (1024L * 1024L)
+                val usableMb = rootDir.usableSpace / (1024L * 1024L)
                 "Stockage interne prêt (${settings.effectiveBackupFolder}/) · $usableMb Mo disponibles."
             }
         }

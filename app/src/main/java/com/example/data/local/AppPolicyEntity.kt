@@ -36,4 +36,7 @@ data class AppPolicyEntity(
     val pendingRequestTokenHash: String? = null,
     val pendingRequestExpiresAtMillis: Long = 0L,
     val maxQuotaBytes: Long = 0L,
+    val allowDeposit: Boolean = true,
+    val allowRestore: Boolean = true,
+    val allowSchedule: Boolean = true,
 )

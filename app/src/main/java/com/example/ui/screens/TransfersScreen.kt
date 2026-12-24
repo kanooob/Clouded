@@ -50,9 +50,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.data.local.TransferStatus
 import com.example.ui.components.ActionHistorySheet
 import com.example.ui.components.AppBackupsSheet
@@ -124,7 +126,7 @@ fun TransfersScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Clouded",
+                        text = stringResource(R.string.app_name),
                         style = MaterialTheme.typography.headlineSmall,
                     )
                 },

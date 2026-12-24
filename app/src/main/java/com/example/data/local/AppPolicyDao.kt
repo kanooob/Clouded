@@ -54,6 +54,20 @@ interface AppPolicyDao {
     )
 
     @Query(
+        "UPDATE app_policies SET allowDeposit = :allowDeposit, " +
+            "allowRestore = :allowRestore, allowSchedule = :allowSchedule, " +
+            "lastInteractionMillis = :timestamp " +
+            "WHERE packageName = :packageName"
+    )
+    suspend fun updateScopes(
+        packageName: String,
+        allowDeposit: Boolean,
+        allowRestore: Boolean,
+        allowSchedule: Boolean,
+        timestamp: Long = System.currentTimeMillis(),
+    )
+
+    @Query(
         "UPDATE app_policies SET pendingRequestTokenHash = :tokenHash, " +
             "pendingRequestExpiresAtMillis = :expiresAtMillis, " +
             "lastRequestAtMillis = :requestedAtMillis, lastRequestStatus = :statusText " +

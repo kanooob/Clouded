@@ -233,6 +233,9 @@ class BackupRepository(
         appLabel: String,
         status: AppApprovalStatus,
         pinnedCertSha256: String? = null,
+        allowDeposit: Boolean? = null,
+        allowRestore: Boolean? = null,
+        allowSchedule: Boolean? = null,
     ) = withContext(Dispatchers.IO) {
         val effectiveCert = if (status == AppApprovalStatus.ALLOWED) {
             pinnedCertSha256 ?: IpcSecurity.computeSigningCertSha256(context, packageName)
@@ -241,27 +244,71 @@ class BackupRepository(
         }
         val existing = policyDao.getByPackage(packageName)
         if (existing != null) {
+            val nextDeposit = allowDeposit ?: existing.allowDeposit
+            val nextRestore = allowRestore ?: existing.allowRestore
+            val nextSchedule = allowSchedule ?: existing.allowSchedule
             policyDao.updateStatusAndCert(
                 packageName = packageName,
                 status = status,
                 certSha256 = effectiveCert,
                 timestamp = System.currentTimeMillis(),
             )
-            if (status == AppApprovalStatus.ALLOWED && !effectiveCert.isNullOrBlank()) {
+            if (allowDeposit != null || allowRestore != null || allowSchedule != null) {
+                policyDao.updateScopes(
+                    packageName = packageName,
+                    allowDeposit = nextDeposit,
+                    allowRestore = nextRestore,
+                    allowSchedule = nextSchedule,
+                    timestamp = System.currentTimeMillis(),
+                )
+            }
+            if (status == AppApprovalStatus.ALLOWED && !effectiveCert.isNullOrBlank() && nextSchedule) {
                 BackupRequestWorker.schedule(context, packageName, existing.scheduleFrequency)
             } else {
                 BackupRequestWorker.cancel(context, packageName)
             }
         } else {
-            policyDao.upsert(
-                AppPolicyEntity(
-                    packageName = packageName,
-                    appLabel = appLabel,
-                    status = status,
-                    signingCertSha256 = effectiveCert,
-                    lastInteractionMillis = System.currentTimeMillis(),
-                ),
+            val nextDeposit = allowDeposit ?: true
+            val nextRestore = allowRestore ?: true
+            val nextSchedule = allowSchedule ?: true
+            val created = AppPolicyEntity(
+                packageName = packageName,
+                appLabel = appLabel,
+                status = status,
+                signingCertSha256 = effectiveCert,
+                lastInteractionMillis = System.currentTimeMillis(),
+                allowDeposit = nextDeposit,
+                allowRestore = nextRestore,
+                allowSchedule = nextSchedule,
             )
+            policyDao.upsert(created)
+            if (status == AppApprovalStatus.ALLOWED && !effectiveCert.isNullOrBlank() && nextSchedule) {
+                BackupRequestWorker.schedule(context, packageName, created.scheduleFrequency)
+            }
+        }
+    }
+
+    suspend fun updateAppScopes(
+        packageName: String,
+        allowDeposit: Boolean,
+        allowRestore: Boolean,
+        allowSchedule: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        val existing = policyDao.getByPackage(packageName) ?: return@withContext
+        policyDao.updateScopes(
+            packageName = packageName,
+            allowDeposit = allowDeposit,
+            allowRestore = allowRestore,
+            allowSchedule = allowSchedule,
+            timestamp = System.currentTimeMillis(),
+        )
+        if (existing.status == AppApprovalStatus.ALLOWED &&
+            !existing.signingCertSha256.isNullOrBlank() &&
+            allowSchedule
+        ) {
+            BackupRequestWorker.schedule(context, packageName, existing.scheduleFrequency)
+        } else {
+            BackupRequestWorker.cancel(context, packageName)
         }
     }
 
@@ -284,7 +331,10 @@ class BackupRepository(
             frequency = frequency,
             timestamp = System.currentTimeMillis(),
         )
-        if (existing.status == AppApprovalStatus.ALLOWED && !existing.signingCertSha256.isNullOrBlank()) {
+        if (existing.status == AppApprovalStatus.ALLOWED &&
+            !existing.signingCertSha256.isNullOrBlank() &&
+            existing.allowSchedule
+        ) {
             BackupRequestWorker.schedule(context, packageName, frequency)
         } else {
             BackupRequestWorker.cancel(context, packageName)

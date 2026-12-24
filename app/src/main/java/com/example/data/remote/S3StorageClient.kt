@@ -132,10 +132,43 @@ class S3StorageClient {
             )
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    throw IOException("Échec S3 (${response.code} ${response.message}) : vérifiez endpoint, bucket, région et clés.")
+                    throw IOException(formatHttpError("Échec S3", response.code, response.message, response.body?.string()))
                 }
             }
-            "Bucket S3 « ${settings.s3Bucket} » accessible et authentifié (SigV4)."
+            val probeKey = objectKeyFor(settings, ".clouded_probe_${UUID.randomUUID().toString().take(8)}.tmp")
+            val probeContent = "clouded-probe"
+            val probeUrl = buildObjectUrl(settings, baseEndpoint, probeKey)
+            try {
+                val putReq = signRequest(
+                    settings = settings,
+                    method = "PUT",
+                    url = probeUrl,
+                    body = probeContent.toRequestBody(TEXT_PLAIN_MEDIA_TYPE),
+                    contentType = "text/plain; charset=utf-8",
+                    payloadHash = sha256Hex(probeContent),
+                )
+                client.newCall(putReq).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException(formatHttpError("Échec test d'écriture S3", response.code, response.message, response.body?.string()))
+                    }
+                }
+                val delReq = signRequest(
+                    settings = settings,
+                    method = "DELETE",
+                    url = probeUrl,
+                    body = null,
+                    contentType = null,
+                    payloadHash = EMPTY_SHA256,
+                )
+                client.newCall(delReq).execute().use { response ->
+                    if (!response.isSuccessful && response.code != 404) {
+                        throw IOException(formatHttpError("Échec test de suppression S3", response.code, response.message, response.body?.string()))
+                    }
+                }
+            } finally {
+                runCatching { deleteObjectByKey(settings, baseEndpoint, probeKey) }
+            }
+            "Bucket S3 « ${settings.s3Bucket} » accessible (lecture, écriture et suppression vérifiées)."
         }
     }
 
@@ -166,7 +199,7 @@ class S3StorageClient {
                 )
                 client.newCall(putReq).execute().use { response ->
                     if (!response.isSuccessful) {
-                        throw IOException("Échec PUT temporaire S3 (${response.code} ${response.message})")
+                        throw IOException(formatHttpError("Échec PUT temporaire S3", response.code, response.message, response.body?.string()))
                     }
                 }
                 copyObjectAndDeleteTemp(settings, baseEndpoint, tempKey, finalKey)
@@ -201,7 +234,7 @@ class S3StorageClient {
                 )
                 client.newCall(putReq).execute().use { response ->
                     if (!response.isSuccessful) {
-                        throw IOException("Échec PUT métadonnée temporaire S3 (${response.code} ${response.message})")
+                        throw IOException(formatHttpError("Échec PUT métadonnée temporaire S3", response.code, response.message, response.body?.string()))
                     }
                 }
                 copyObjectAndDeleteTemp(settings, baseEndpoint, tempKey, finalKey)
@@ -230,7 +263,7 @@ class S3StorageClient {
             )
             client.newCall(req).execute().use { response ->
                 if (!response.isSuccessful) {
-                    throw IOException("Échec HEAD S3 (${response.code} ${response.message})")
+                    throw IOException(formatHttpError("Échec HEAD S3", response.code, response.message, response.body?.string()))
                 }
                 response.header("Content-Length")?.toLongOrNull() ?: -1L
             }
@@ -265,7 +298,7 @@ class S3StorageClient {
         )
         client.newCall(copyRequest).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IOException("Échec CopyObject S3 (${response.code} ${response.message})")
+                throw IOException(formatHttpError("Échec CopyObject S3", response.code, response.message, response.body?.string()))
             }
         }
         runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
@@ -308,7 +341,7 @@ class S3StorageClient {
             client.newCall(request).execute().use { response ->
                 if (response.code == 404) return@runCatching null
                 if (!response.isSuccessful) {
-                    throw IOException("Échec GET empreinte S3 (${response.code} ${response.message})")
+                    throw IOException(formatHttpError("Échec GET empreinte S3", response.code, response.message, response.body?.string()))
                 }
                 val body = response.body ?: return@runCatching null
                 if (body.contentLength() > maxBytes) return@runCatching null
@@ -337,30 +370,55 @@ class S3StorageClient {
             val fullPrefix = objectKeyFor(settings, relativePrefix).let {
                 if (it.isNotEmpty() && !it.endsWith("/")) "$it/" else it
             }
-            val query = linkedMapOf(
-                "list-type" to "2",
-                "prefix" to fullPrefix,
-            )
-            if (!delimiter.isNullOrEmpty()) {
-                query["delimiter"] = delimiter
-            }
+            val mergedFolders = linkedSetOf<String>()
+            val mergedFiles = mutableListOf<WebDavResource>()
+            var continuationToken: String? = null
+            var pages = 0
 
-            val url = buildObjectUrl(settings, baseEndpoint, "", query)
-            val request = signRequest(
-                settings = settings,
-                method = "GET",
-                url = url,
-                body = null,
-                contentType = null,
-                payloadHash = EMPTY_SHA256,
-            )
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("Échec ListObjectsV2 S3 (${response.code} ${response.message})")
+            do {
+                val query = linkedMapOf(
+                    "list-type" to "2",
+                    "prefix" to fullPrefix,
+                )
+                if (!delimiter.isNullOrEmpty()) {
+                    query["delimiter"] = delimiter
                 }
-                val xml = response.body?.string().orEmpty()
-                parseListObjectsXml(xml, fullPrefix)
-            }
+                if (!continuationToken.isNullOrBlank()) {
+                    query["continuation-token"] = continuationToken
+                }
+
+                val url = buildObjectUrl(settings, baseEndpoint, "", query)
+                val request = signRequest(
+                    settings = settings,
+                    method = "GET",
+                    url = url,
+                    body = null,
+                    contentType = null,
+                    payloadHash = EMPTY_SHA256,
+                )
+                val page = client.newCall(request).execute().use { response ->
+                    val bodyText = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IOException(formatHttpError("Échec ListObjectsV2 S3", response.code, response.message, bodyText))
+                    }
+                    parseListObjectsXml(bodyText, fullPrefix)
+                }
+                mergedFolders.addAll(page.folders)
+                mergedFiles.addAll(page.files)
+                pages++
+                continuationToken = if (page.isTruncated && pages < MAX_LIST_PAGES) {
+                    page.nextContinuationToken
+                } else {
+                    null
+                }
+            } while (!continuationToken.isNullOrBlank())
+
+            S3ListResult(
+                folders = mergedFolders.toList(),
+                files = mergedFiles,
+                isTruncated = false,
+                nextContinuationToken = null,
+            )
         }
     }
 
@@ -393,7 +451,7 @@ class S3StorageClient {
             var totalBytes = 0L
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    throw IOException("Échec GET S3 (${response.code} ${response.message})")
+                    throw IOException(formatHttpError("Échec GET S3", response.code, response.message, response.body?.string()))
                 }
                 val body = response.body ?: throw IOException("Réponse vide du serveur S3.")
                 body.byteStream().use { input ->
@@ -438,7 +496,7 @@ class S3StorageClient {
             var totalBytes = 0L
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    throw IOException("Échec GET S3 (${response.code} ${response.message})")
+                    throw IOException(formatHttpError("Échec GET S3", response.code, response.message, response.body?.string()))
                 }
                 val body = response.body ?: throw IOException("Réponse vide du serveur S3.")
                 body.byteStream().use { input ->
@@ -474,7 +532,7 @@ class S3StorageClient {
             )
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful && response.code != 404) {
-                    throw IOException("Échec DELETE S3 (${response.code} ${response.message})")
+                    throw IOException(formatHttpError("Échec DELETE S3", response.code, response.message, response.body?.string()))
                 }
             }
         }
@@ -520,7 +578,7 @@ class S3StorageClient {
                 )
                 client.newCall(copyRequest).execute().use { response ->
                     if (!response.isSuccessful) {
-                        throw IOException("Échec copie S3 (${response.code} ${response.message})")
+                        throw IOException(formatHttpError("Échec copie S3", response.code, response.message, response.body?.string()))
                     }
                 }
             }
@@ -537,7 +595,7 @@ class S3StorageClient {
                 )
                 client.newCall(delRequest).execute().use { response ->
                     if (!response.isSuccessful && response.code != 404) {
-                        throw IOException("Échec suppression ancien objet S3 (${response.code} ${response.message})")
+                        throw IOException(formatHttpError("Échec suppression ancien objet S3", response.code, response.message, response.body?.string()))
                     }
                 }
             }
@@ -570,11 +628,11 @@ class S3StorageClient {
                 payloadHash = EMPTY_SHA256,
             )
             val page = client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IOException("Échec ListObjectsV2 S3 (${response.code} ${response.message})")
+                    throw IOException(formatHttpError("Échec ListObjectsV2 S3", response.code, response.message, bodyText))
                 }
-                val xml = response.body?.string().orEmpty()
-                parseListObjectsXml(xml, fullPrefix)
+                parseListObjectsXml(bodyText, fullPrefix)
             }
             allKeys.addAll(page.files.map { it.href })
             continuationToken = if (page.isTruncated) page.nextContinuationToken else null
@@ -719,6 +777,13 @@ class S3StorageClient {
             "${url.host}:${url.port}"
         }
 
+        val sessionToken = settings.s3SessionToken.trim()
+        val effectiveExtraHeaders = if (sessionToken.isNotEmpty() && extraHeaders.keys.none { it.equals("x-amz-security-token", ignoreCase = true) }) {
+            extraHeaders + ("x-amz-security-token" to sessionToken)
+        } else {
+            extraHeaders
+        }
+
         val canonicalHeadersMap = TreeMap<String, String>()
         canonicalHeadersMap["host"] = hostHeader
         canonicalHeadersMap["x-amz-content-sha256"] = payloadHash
@@ -726,7 +791,7 @@ class S3StorageClient {
         if (!contentType.isNullOrBlank()) {
             canonicalHeadersMap["content-type"] = contentType
         }
-        extraHeaders.forEach { (key, value) ->
+        effectiveExtraHeaders.forEach { (key, value) ->
             canonicalHeadersMap[key.lowercase(Locale.ROOT)] = value.trim()
         }
 
@@ -779,10 +844,35 @@ class S3StorageClient {
         if (!contentType.isNullOrBlank()) {
             requestBuilder.header("Content-Type", contentType)
         }
-        extraHeaders.forEach { (key, value) ->
+        effectiveExtraHeaders.forEach { (key, value) ->
             requestBuilder.header(key, value)
         }
         return requestBuilder.build()
+    }
+
+    private fun formatHttpError(prefix: String, code: Int, message: String, xmlBody: String?): String {
+        val xmlDetail = parseErrorXml(xmlBody)
+        return if (!xmlDetail.isNullOrBlank()) {
+            "$prefix ($code $message) : $xmlDetail"
+        } else {
+            "$prefix ($code $message)"
+        }
+    }
+
+    internal fun parseErrorXml(xml: String?): String? {
+        if (xml.isNullOrBlank()) return null
+        return runCatching {
+            val code = Regex("<Code>\\s*([^<]+?)\\s*</Code>", RegexOption.IGNORE_CASE)
+                .find(xml)?.groupValues?.getOrNull(1)?.trim()
+            val msg = Regex("<Message>\\s*([^<]+?)\\s*</Message>", RegexOption.IGNORE_CASE)
+                .find(xml)?.groupValues?.getOrNull(1)?.trim()
+            when {
+                !code.isNullOrBlank() && !msg.isNullOrBlank() -> "$code — $msg"
+                !msg.isNullOrBlank() -> msg
+                !code.isNullOrBlank() -> code
+                else -> null
+            }
+        }.getOrNull()
     }
 
     private fun deriveSigningKey(
@@ -855,6 +945,7 @@ class S3StorageClient {
 
     companion object {
         private const val STREAM_BUFFER_BYTES = 64 * 1024
+        private const val MAX_LIST_PAGES = 50
         private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
         private val TEXT_PLAIN_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()

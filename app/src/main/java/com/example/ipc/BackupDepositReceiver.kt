@@ -51,7 +51,6 @@ class BackupDepositReceiver : BroadcastReceiver() {
 
         val sourceUri = extractSourceUri(intent) ?: return
 
-        val extraAppName = intent.getStringExtra(BackupVaultContract.EXTRA_APP_NAME)
         val extraExtension = intent.getStringExtra(BackupVaultContract.EXTRA_EXTENSION)
         val extraSystem = intent.getStringExtra(BackupVaultContract.EXTRA_SYSTEM)
         val extraSha256 = intent.getStringExtra(BackupVaultContract.EXTRA_SHA256)
@@ -66,11 +65,13 @@ class BackupDepositReceiver : BroadcastReceiver() {
                     verifiedCallerPackage = verifiedCallerPackage,
                     rawToken = requestToken,
                 ) ?: return@launch
+                if (!matchedPolicy.allowDeposit) return@launch
 
+                val verifiedAppLabel = repo.resolveInstalledAppLabel(matchedPolicy.packageName)
                 val depositResult = repo.stageAndEnqueueDeposit(
                     sourceUri = sourceUri,
                     callingPackage = matchedPolicy.packageName,
-                    extraAppName = extraAppName ?: matchedPolicy.appLabel,
+                    extraAppName = verifiedAppLabel,
                     extraExtension = extraExtension,
                     extraSystem = extraSystem,
                     expectedSha256 = extraSha256,

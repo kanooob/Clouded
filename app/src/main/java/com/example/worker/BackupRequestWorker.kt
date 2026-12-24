@@ -105,6 +105,12 @@ class BackupRequestWorker(
             if (policy.status != AppApprovalStatus.ALLOWED) {
                 throw IllegalStateException("Application non autorisée : $targetPackage")
             }
+            if (!policy.allowDeposit) {
+                throw IllegalStateException("Portée « Déposer » désactivée pour ${policy.appLabel}.")
+            }
+            if (reason == BackupVaultContract.REASON_SCHEDULED && !policy.allowSchedule) {
+                throw IllegalStateException("Portée « Planifier » désactivée pour ${policy.appLabel}.")
+            }
 
             val pinnedCert = policy.signingCertSha256
                 ?: throw IllegalStateException("Signature non épinglée pour $targetPackage — ré-appairage requis.")

@@ -93,9 +93,27 @@ class NfsStorageClient {
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val nfs = connectNfs(settings)
-            val folderSegments = BackupPathSpec.backupFolderSegments(settings.effectiveBackupFolder)
-            ensureDirectories(nfs, folderSegments)
-            "Export NFS ${settings.nfsHost}:${settings.nfsExport} accessible · dossier ${settings.effectiveBackupFolder}/ vérifié."
+            val probeName = "/.clouded_probe_${UUID.randomUUID().toString().take(8)}.tmp"
+            val probeFile = Nfs3File(nfs, probeName)
+            try {
+                if (!probeFile.exists()) {
+                    probeFile.createNewFile()
+                }
+                NfsFileOutputStream(probeFile).use { dst ->
+                    dst.write("clouded-probe".toByteArray(StandardCharsets.UTF_8))
+                    dst.flush()
+                }
+                if (!probeFile.exists()) {
+                    throw IOException("Écriture de test non confirmée sur l'export NFS.")
+                }
+                probeFile.delete()
+                if (probeFile.exists()) {
+                    throw IOException("Suppression du fichier de test impossible sur l'export NFS.")
+                }
+            } finally {
+                runCatching { if (probeFile.exists()) probeFile.delete() }
+            }
+            "Export NFS ${settings.nfsHost}:${settings.nfsExport} accessible (lecture, écriture et suppression vérifiées)."
         }
     }
 

@@ -30,10 +30,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,7 @@ import com.example.data.BackupNotFoundException
 import com.example.data.BackupSizeLimitException
 import com.example.data.CallerAuthResult
 import com.example.data.local.AppApprovalStatus
+import com.example.data.local.AppPolicyEntity
 import com.example.ui.theme.CloudedTheme
 import kotlinx.coroutines.launch
 import java.io.File
@@ -148,7 +151,7 @@ class BackupBridgeActivity : ComponentActivity() {
                             appLabel = state.appLabel,
                             signingCertSha256 = state.signingCertSha256,
                             requestedActionLabel = state.requestedActionLabel,
-                            onApprove = {
+                            onApprove = { allowDeposit, allowRestore, allowSchedule ->
                                 lifecycleScope.launch {
                                     val repo = (application as CloudedApplication).container.backupRepository
                                     repo.setAppApproval(
@@ -156,9 +159,14 @@ class BackupBridgeActivity : ComponentActivity() {
                                         appLabel = state.appLabel,
                                         status = AppApprovalStatus.ALLOWED,
                                         pinnedCertSha256 = state.signingCertSha256,
+                                        allowDeposit = allowDeposit,
+                                        allowRestore = allowRestore,
+                                        allowSchedule = allowSchedule,
                                     )
                                     uiState = BridgeUiState.Processing
-                                    dispatchAction(state.callerPackage)
+                                    val appDb = (application as CloudedApplication).container.database
+                                    val policy = appDb.appPolicyDao().getByPackage(state.callerPackage)
+                                    dispatchAction(state.callerPackage, policy)
                                 }
                             },
                             onDeny = {
@@ -183,12 +191,11 @@ class BackupBridgeActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val repo = (application as CloudedApplication).container.backupRepository
-            val appLabel = intent.getStringExtra(BackupVaultContract.EXTRA_APP_NAME)
-                ?.takeIf { it.isNotBlank() }
-                ?: repo.resolveInstalledAppLabel(callerPackage)
+            // Libellé strictement issu de PackageManager, jamais de l'extra fourni par l'appelant.
+            val appLabel = repo.resolveInstalledAppLabel(callerPackage)
 
             when (val auth = repo.verifyCallerOrRegister(callerPackage, appLabel)) {
-                is CallerAuthResult.Allowed -> dispatchAction(callerPackage)
+                is CallerAuthResult.Allowed -> dispatchAction(callerPackage, auth.policy)
                 is CallerAuthResult.Denied -> finishWithError(
                     code = BackupVaultContract.ERROR_ACCESS_DENIED,
                     message = auth.message,
@@ -222,11 +229,30 @@ class BackupBridgeActivity : ComponentActivity() {
         else -> "Accès au coffre"
     }
 
-    private suspend fun dispatchAction(callerPackage: String) {
+    private suspend fun dispatchAction(callerPackage: String, policy: AppPolicyEntity?) {
         when (intent?.action) {
             BackupVaultContract.ACTION_CONNECT -> handleConnect(callerPackage)
-            BackupVaultContract.ACTION_DEPOSIT -> handleDeposit(callerPackage)
-            BackupVaultContract.ACTION_FETCH -> handleFetch(callerPackage)
+            BackupVaultContract.ACTION_DEPOSIT -> {
+                if (policy != null && !policy.allowDeposit) {
+                    finishWithError(
+                        code = BackupVaultContract.ERROR_ACCESS_DENIED,
+                        message = "Portée « Déposer » désactivée pour ${policy.appLabel} dans Clouded.",
+                    )
+                    return
+                }
+                handleDeposit(callerPackage)
+            }
+            BackupVaultContract.ACTION_FETCH -> {
+                val listOnly = intent.getBooleanExtra(BackupVaultContract.EXTRA_LIST_ONLY, false)
+                if (!listOnly && policy != null && !policy.allowRestore) {
+                    finishWithError(
+                        code = BackupVaultContract.ERROR_ACCESS_DENIED,
+                        message = "Portée « Restaurer » désactivée pour ${policy.appLabel} dans Clouded.",
+                    )
+                    return
+                }
+                handleFetch(callerPackage)
+            }
             else -> finishWithError(
                 code = BackupVaultContract.ERROR_UNSUPPORTED_ACTION,
                 message = "Action inconnue.",
@@ -275,7 +301,7 @@ class BackupBridgeActivity : ComponentActivity() {
         }
 
         val repo = (application as CloudedApplication).container.backupRepository
-        val extraAppName = intent.getStringExtra(BackupVaultContract.EXTRA_APP_NAME)
+        val verifiedAppLabel = repo.resolveInstalledAppLabel(callerPackage)
         val extraExtension = intent.getStringExtra(BackupVaultContract.EXTRA_EXTENSION)
         val extraSystem = intent.getStringExtra(BackupVaultContract.EXTRA_SYSTEM)
         val extraSha256 = intent.getStringExtra(BackupVaultContract.EXTRA_SHA256)
@@ -283,7 +309,7 @@ class BackupBridgeActivity : ComponentActivity() {
         val result = repo.stageAndEnqueueDeposit(
             sourceUri = sourceUri,
             callingPackage = callerPackage,
-            extraAppName = extraAppName,
+            extraAppName = verifiedAppLabel,
             extraExtension = extraExtension,
             extraSystem = extraSystem,
             expectedSha256 = extraSha256,
@@ -482,9 +508,13 @@ private fun ApprovalPromptDialog(
     appLabel: String,
     signingCertSha256: String,
     requestedActionLabel: String,
-    onApprove: () -> Unit,
+    onApprove: (allowDeposit: Boolean, allowRestore: Boolean, allowSchedule: Boolean) -> Unit,
     onDeny: () -> Unit,
 ) {
+    var allowDeposit by remember { mutableStateOf(true) }
+    var allowRestore by remember { mutableStateOf(true) }
+    var allowSchedule by remember { mutableStateOf(true) }
+
     AlertDialog(
         onDismissRequest = onDeny,
         icon = {
@@ -549,6 +579,28 @@ private fun ApprovalPromptDialog(
                         }
                     }
                 }
+                Text(
+                    text = "Portées autorisées :",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                )
+                ScopeToggleRow(
+                    label = "Déposer des sauvegardes",
+                    checked = allowDeposit,
+                    onCheckedChange = { allowDeposit = it },
+                    tag = "bridge_scope_deposit_switch",
+                )
+                ScopeToggleRow(
+                    label = "Restaurer des sauvegardes",
+                    checked = allowRestore,
+                    onCheckedChange = { allowRestore = it },
+                    tag = "bridge_scope_restore_switch",
+                )
+                ScopeToggleRow(
+                    label = "Planifier des demandes auto",
+                    checked = allowSchedule,
+                    onCheckedChange = { allowSchedule = it },
+                    tag = "bridge_scope_schedule_switch",
+                )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "Mode strict actif : la signature cryptographique sera épinglée et l'application n'aura accès qu'à son propre dossier isolé.",
@@ -559,7 +611,8 @@ private fun ApprovalPromptDialog(
         },
         confirmButton = {
             Button(
-                onClick = onApprove,
+                onClick = { onApprove(allowDeposit, allowRestore, allowSchedule) },
+                enabled = allowDeposit || allowRestore || allowSchedule,
                 modifier = Modifier.testTag("bridge_approve_button"),
             ) {
                 Text("Autoriser")
@@ -574,4 +627,29 @@ private fun ApprovalPromptDialog(
             }
         },
     )
+}
+
+@Composable
+private fun ScopeToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    tag: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(tag),
+        )
+    }
 }

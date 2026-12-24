@@ -560,6 +560,7 @@ fun S3ConfigForm(
     onTestConnection: () -> Unit,
     onSave: () -> Unit,
     onAllowInsecureLocalHttpChange: ((Boolean) -> Unit)? = null,
+    onSessionTokenChange: ((String) -> Unit)? = null,
 ) {
     var secretVisible by remember { mutableStateOf(false) }
 
@@ -648,6 +649,25 @@ fun S3ConfigForm(
             .fillMaxWidth()
             .testTag("settings_s3_secret_key_input"),
     )
+
+    if (onSessionTokenChange != null) {
+        OutlinedTextField(
+            value = draft.s3SessionToken,
+            onValueChange = onSessionTokenChange,
+            label = { Text("Session Token STS (optionnel)") },
+            placeholder = { Text("Requis pour identifiants temporaires STS") },
+            singleLine = true,
+            visualTransformation = if (secretVisible) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_s3_session_token_input"),
+        )
+    }
 
     OutlinedTextField(
         value = draft.s3Prefix,

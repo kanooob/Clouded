@@ -105,6 +105,7 @@ data class VaultSettings(
     val s3Region: String = "us-east-1",
     val s3AccessKey: String = "",
     val s3SecretKey: String = "",
+    val s3SessionToken: String = "",
     val s3Prefix: String = "",
     val s3ForcePathStyle: Boolean = true,
     val autoApproveNewApps: Boolean = false,
@@ -113,6 +114,7 @@ data class VaultSettings(
     val defaultScheduleFrequency: BackupScheduleFrequency = BackupScheduleFrequency.DAILY,
     val maxBackupsPerApp: Int = 10,
     val allowInsecureLocalHttp: Boolean = false,
+    val appLockEnabled: Boolean = false,
     val deviceId: String = "",
     val deviceName: String = "",
     val backupEncryptionEnabled: Boolean = false,
@@ -313,6 +315,7 @@ class VaultSettingsRepository(context: Context) {
         val encryptedSmbPass = KeystoreCrypto.encrypt(newSettings.smbPassword)
         val encryptedS3Access = KeystoreCrypto.encrypt(newSettings.s3AccessKey.trim())
         val encryptedS3Secret = KeystoreCrypto.encrypt(newSettings.s3SecretKey)
+        val encryptedS3SessionToken = KeystoreCrypto.encrypt(newSettings.s3SessionToken.trim())
         val encryptedMasterKey = KeystoreCrypto.encrypt(newSettings.backupEncryptionMasterKeyCachedBase64)
 
         val normalizedDeviceId = newSettings.deviceId.trim().ifBlank { getOrCreateDeviceId() }
@@ -347,6 +350,7 @@ class VaultSettingsRepository(context: Context) {
             .putString(KEY_S3_REGION, normalizedS3Region)
             .putString(KEY_S3_ACCESS_KEY, encryptedS3Access)
             .putString(KEY_S3_SECRET_KEY, encryptedS3Secret)
+            .putString(KEY_S3_SESSION_TOKEN, encryptedS3SessionToken)
             .putString(KEY_S3_PREFIX, normalizedS3Prefix)
             .putBoolean(KEY_S3_FORCE_PATH_STYLE, newSettings.s3ForcePathStyle)
             .putBoolean(KEY_AUTO_APPROVE, newSettings.autoApproveNewApps)
@@ -355,6 +359,7 @@ class VaultSettingsRepository(context: Context) {
             .putString(KEY_DEFAULT_SCHEDULE_FREQUENCY, newSettings.defaultScheduleFrequency.name)
             .putInt(KEY_MAX_BACKUPS_PER_APP, clampedRetention)
             .putBoolean(KEY_ALLOW_INSECURE_LOCAL_HTTP, newSettings.allowInsecureLocalHttp)
+            .putBoolean(KEY_APP_LOCK_ENABLED, newSettings.appLockEnabled)
             .putString(KEY_DEVICE_ID, normalizedDeviceId)
             .putString(KEY_DEVICE_NAME, normalizedDeviceName)
             .putBoolean(KEY_BACKUP_ENC_ENABLED, newSettings.backupEncryptionEnabled)
@@ -391,6 +396,7 @@ class VaultSettingsRepository(context: Context) {
             s3Bucket = normalizedS3Bucket,
             s3Region = normalizedS3Region,
             s3AccessKey = newSettings.s3AccessKey.trim(),
+            s3SessionToken = newSettings.s3SessionToken.trim(),
             s3Prefix = normalizedS3Prefix,
             maxBackupsPerApp = clampedRetention,
             deviceId = normalizedDeviceId,
@@ -497,6 +503,7 @@ class VaultSettingsRepository(context: Context) {
             s3Region = prefs.getString(KEY_S3_REGION, "us-east-1").orEmpty().ifBlank { "us-east-1" },
             s3AccessKey = decryptSecret(KEY_S3_ACCESS_KEY),
             s3SecretKey = decryptSecret(KEY_S3_SECRET_KEY),
+            s3SessionToken = decryptSecret(KEY_S3_SESSION_TOKEN),
             s3Prefix = prefs.getString(KEY_S3_PREFIX, "").orEmpty(),
             s3ForcePathStyle = prefs.getBoolean(KEY_S3_FORCE_PATH_STYLE, true),
             autoApproveNewApps = prefs.getBoolean(KEY_AUTO_APPROVE, false),
@@ -505,6 +512,7 @@ class VaultSettingsRepository(context: Context) {
             defaultScheduleFrequency = defaultFreq,
             maxBackupsPerApp = maxBackupsPerApp,
             allowInsecureLocalHttp = prefs.getBoolean(KEY_ALLOW_INSECURE_LOCAL_HTTP, false),
+            appLockEnabled = prefs.getBoolean(KEY_APP_LOCK_ENABLED, false),
             deviceId = getOrCreateDeviceId(),
             deviceName = prefs.getString(KEY_DEVICE_NAME, "").orEmpty().ifBlank { VaultSettings.defaultDeviceName() },
             backupEncryptionEnabled = prefs.getBoolean(KEY_BACKUP_ENC_ENABLED, false),
@@ -554,6 +562,7 @@ class VaultSettingsRepository(context: Context) {
         private const val KEY_S3_REGION = "s3_region"
         private const val KEY_S3_ACCESS_KEY = "s3_access_key_enc"
         private const val KEY_S3_SECRET_KEY = "s3_secret_key_enc"
+        private const val KEY_S3_SESSION_TOKEN = "s3_session_token_enc"
         private const val KEY_S3_PREFIX = "s3_prefix"
         private const val KEY_S3_FORCE_PATH_STYLE = "s3_force_path_style"
         private const val KEY_AUTO_APPROVE = "auto_approve_new_apps"
@@ -562,6 +571,7 @@ class VaultSettingsRepository(context: Context) {
         private const val KEY_DEFAULT_SCHEDULE_FREQUENCY = "default_schedule_frequency"
         private const val KEY_MAX_BACKUPS_PER_APP = "max_backups_per_app"
         private const val KEY_ALLOW_INSECURE_LOCAL_HTTP = "allow_insecure_local_http"
+        private const val KEY_APP_LOCK_ENABLED = "app_lock_enabled"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_BACKUP_ENC_ENABLED = "backup_enc_enabled"

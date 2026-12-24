@@ -1,9 +1,9 @@
 package com.example
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,8 +31,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.annotation.StringRes
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -41,6 +43,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ui.components.AppLockGate
 import com.example.ui.screens.AppPermissionsScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.SettingsScreen
@@ -67,7 +70,7 @@ object AppPermissionsRoute
 
 private data class NavTab(
     val route: Any,
-    val label: String,
+    @StringRes val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
     val testTag: String,
@@ -76,28 +79,28 @@ private data class NavTab(
 private val navTabs = listOf(
     NavTab(
         route = TransfersRoute,
-        label = "Accueil",
+        labelRes = R.string.nav_transfers,
         selectedIcon = Icons.Rounded.SwapVert,
         unselectedIcon = Icons.Outlined.SwapVert,
         testTag = "nav_tab_transfers",
     ),
     NavTab(
         route = ExplorerRoute,
-        label = "Coffre",
+        labelRes = R.string.nav_explorer,
         selectedIcon = Icons.Rounded.CloudQueue,
         unselectedIcon = Icons.Outlined.CloudQueue,
         testTag = "nav_tab_explorer",
     ),
     NavTab(
         route = SettingsRoute,
-        label = "Paramètres",
+        labelRes = R.string.nav_settings,
         selectedIcon = Icons.Rounded.Settings,
         unselectedIcon = Icons.Outlined.Settings,
         testTag = "nav_tab_settings",
     ),
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,16 +112,21 @@ class MainActivity : ComponentActivity() {
             val settings by app.container.settingsRepository.settings.collectAsStateWithLifecycle()
 
             CloudedTheme {
-                if (!settings.onboardingCompleted) {
-                    val onboardingVm: OnboardingViewModel = viewModel()
-                    OnboardingScreen(
-                        viewModel = onboardingVm,
-                        onCompleted = {
-                            // settings.onboardingCompleted is now true, triggering direct transition to home
-                        },
-                    )
-                } else {
-                    CloudedAppShell(useNavRail = useNavRail)
+                AppLockGate(
+                    enabled = settings.appLockEnabled,
+                    activity = this,
+                ) {
+                    if (!settings.onboardingCompleted) {
+                        val onboardingVm: OnboardingViewModel = viewModel()
+                        OnboardingScreen(
+                            viewModel = onboardingVm,
+                            onCompleted = {
+                                // settings.onboardingCompleted is now true, triggering direct transition to home
+                            },
+                        )
+                    } else {
+                        CloudedAppShell(useNavRail = useNavRail)
+                    }
                 }
             }
         }
@@ -153,16 +161,17 @@ fun CloudedAppShell(useNavRail: Boolean) {
                 NavigationBar {
                     navTabs.forEach { tab ->
                         val selected = currentDestination?.hasRoute(tab.route::class) == true
+                        val label = stringResource(tab.labelRes)
                         NavigationBarItem(
                             selected = selected,
                             onClick = { navigateToTab(tab.route) },
                             icon = {
                                 Icon(
                                     imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                    contentDescription = tab.label,
+                                    contentDescription = label,
                                 )
                             },
-                            label = { Text(tab.label) },
+                            label = { Text(label) },
                             modifier = Modifier.testTag(tab.testTag),
                         )
                     }
@@ -179,16 +188,17 @@ fun CloudedAppShell(useNavRail: Boolean) {
                 NavigationRail {
                     navTabs.forEach { tab ->
                         val selected = currentDestination?.hasRoute(tab.route::class) == true
+                        val label = stringResource(tab.labelRes)
                         NavigationRailItem(
                             selected = selected,
                             onClick = { navigateToTab(tab.route) },
                             icon = {
                                 Icon(
                                     imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                    contentDescription = tab.label,
+                                    contentDescription = label,
                                 )
                             },
-                            label = { Text(tab.label) },
+                            label = { Text(label) },
                             modifier = Modifier.testTag(tab.testTag),
                         )
                     }

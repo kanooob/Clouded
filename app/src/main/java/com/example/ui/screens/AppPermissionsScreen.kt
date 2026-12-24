@@ -407,6 +407,9 @@ fun AppPermissionsScreen(
         PolicyOptionsSheet(
             policy = policy,
             onDismiss = { selectedPolicyPackage = null },
+            onUpdateScopes = { allowDeposit, allowRestore, allowSchedule ->
+                viewModel.updateAppScopes(policy, allowDeposit, allowRestore, allowSchedule)
+            },
             onUpdateSchedule = { frequency ->
                 viewModel.updateAppSchedule(policy, frequency)
             },
@@ -572,6 +575,17 @@ fun AppPolicyCard(
                 }
             }
 
+            if (policy.status == AppApprovalStatus.ALLOWED) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ScopeBadge(label = "Déposer", active = policy.allowDeposit)
+                    ScopeBadge(label = "Restaurer", active = policy.allowRestore)
+                    ScopeBadge(label = "Planifier", active = policy.allowSchedule)
+                }
+            }
+
             if (!policy.securityAlertMessage.isNullOrBlank()) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -601,11 +615,38 @@ fun AppPolicyCard(
     }
 }
 
+@Composable
+private fun ScopeBadge(
+    label: String,
+    active: Boolean,
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (active) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+            },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun PolicyOptionsSheet(
     policy: AppPolicyEntity,
     onDismiss: () -> Unit,
+    onUpdateScopes: (allowDeposit: Boolean, allowRestore: Boolean, allowSchedule: Boolean) -> Unit,
     onUpdateSchedule: (BackupScheduleFrequency) -> Unit,
     onRequestNow: () -> Unit,
     onResetPairing: () -> Unit,
@@ -656,6 +697,39 @@ private fun PolicyOptionsSheet(
 
             if (isAllowed) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                Text(
+                    text = "Portées autorisées",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                PolicyScopeSwitchRow(
+                    title = "Déposer",
+                    subtitle = "Envoyer de nouvelles sauvegardes vers le coffre.",
+                    checked = policy.allowDeposit,
+                    onCheckedChange = {
+                        onUpdateScopes(it, policy.allowRestore, policy.allowSchedule)
+                    },
+                    tag = "scope_deposit_${policy.packageName}",
+                )
+                PolicyScopeSwitchRow(
+                    title = "Restaurer",
+                    subtitle = "Récupérer ses sauvegardes existantes.",
+                    checked = policy.allowRestore,
+                    onCheckedChange = {
+                        onUpdateScopes(policy.allowDeposit, it, policy.allowSchedule)
+                    },
+                    tag = "scope_restore_${policy.packageName}",
+                )
+                PolicyScopeSwitchRow(
+                    title = "Planifier",
+                    subtitle = "Recevoir des demandes périodiques automatiques.",
+                    checked = policy.allowSchedule,
+                    onCheckedChange = {
+                        onUpdateScopes(policy.allowDeposit, policy.allowRestore, it)
+                    },
+                    tag = "scope_schedule_${policy.packageName}",
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -672,20 +746,28 @@ private fun PolicyOptionsSheet(
                     )
                 }
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    BackupScheduleFrequency.entries.forEach { frequency ->
-                        FilterChip(
-                            selected = policy.scheduleFrequency == frequency,
-                            onClick = { onUpdateSchedule(frequency) },
-                            label = { Text(frequency.label) },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("schedule_chip_${policy.packageName}_${frequency.name.lowercase()}"),
-                        )
+                if (policy.allowSchedule) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        BackupScheduleFrequency.entries.forEach { frequency ->
+                            FilterChip(
+                                selected = policy.scheduleFrequency == frequency,
+                                onClick = { onUpdateSchedule(frequency) },
+                                label = { Text(frequency.label) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("schedule_chip_${policy.packageName}_${frequency.name.lowercase()}"),
+                            )
+                        }
                     }
+                } else {
+                    Text(
+                        text = "Activez la portée « Planifier » ci-dessus pour programmer des demandes automatiques.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 val statusDetails = buildString {
@@ -740,5 +822,37 @@ private fun PolicyOptionsSheet(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PolicyScopeSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    tag: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(tag),
+        )
     }
 }
