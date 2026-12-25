@@ -51,6 +51,7 @@ import com.example.data.prefs.VaultSettings
 import com.example.data.remote.TransportSecurity
 import com.example.domain.BackupPathSpec
 import com.example.ui.viewmodel.ConnectionTestState
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
 fun StorageModeOptionTile(
@@ -721,11 +722,19 @@ fun InsecureHttpWarningSection(
     tag: String,
 ) {
     val host = remember(urlValue) {
-        urlValue.trim()
-            .removePrefix("http://")
-            .removePrefix("HTTP://")
+        val trimmed = urlValue.trim()
+        trimmed.toHttpUrlOrNull()?.host ?: trimmed
+            .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
             .substringBefore('/')
-            .substringBefore(':')
+            .substringBefore('?')
+            .let { authority ->
+                if (authority.startsWith("[")) {
+                    authority.substringAfter('[').substringBefore(']')
+                } else {
+                    authority.substringBefore(':')
+                }
+            }
+            .let(TransportSecurity::normalizeHost)
     }
     val isPublicHttp = remember(urlValue, host) {
         TransportSecurity.isInsecureHttpUrl(urlValue) &&
@@ -755,8 +764,10 @@ fun InsecureHttpWarningSection(
                 Text(
                     text = if (isPublicHttp) {
                         "HTTP non chiffré refusé vers un hôte public ($host). Utilisez https:// pour protéger vos identifiants et sauvegardes."
+                    } else if (host.isNotBlank()) {
+                        "Connexion HTTP non chiffrée vers « $host » : vos identifiants et le contenu transiteront en clair sur le réseau local. Autorisé uniquement pour cet hôte (réseau local de confiance) ; HTTPS est fortement recommandé."
                     } else {
-                        "Connexion HTTP non chiffrée : à réserver strictement à un réseau local de confiance (LAN privé). HTTPS est fortement recommandé."
+                        "Connexion HTTP non chiffrée : vos identifiants et le contenu transiteront en clair sur le réseau local. Autorisé uniquement pour l'hôte configuré (réseau local de confiance) ; HTTPS est fortement recommandé."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,

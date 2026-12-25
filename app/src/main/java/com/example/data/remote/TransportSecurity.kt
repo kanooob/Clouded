@@ -1,12 +1,17 @@
 package com.example.data.remote
 
+import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import java.net.InetAddress
+import java.util.Locale
 
 /**
  * Politique de sécurité transport (HTTPS par défaut).
- * HTTP en clair n'est autorisé que sur option explicite ET uniquement vers un réseau local de confiance
+ * HTTP en clair n'est autorisé que sur option explicite ET uniquement vers l'hôte
+ * exact du serveur configuré sur un réseau local de confiance
  * (loopback, RFC1918, link-local ou domaines locaux .local/.lan/.home.arpa).
  */
 object TransportSecurity {
@@ -14,8 +19,11 @@ object TransportSecurity {
     fun isInsecureHttpUrl(rawUrl: String): Boolean =
         rawUrl.trim().startsWith("http://", ignoreCase = true)
 
+    fun normalizeHost(rawHost: String): String =
+        rawHost.trim().trim('[', ']').lowercase(Locale.ROOT)
+
     fun isPrivateOrLocalHost(rawHost: String): Boolean {
-        val host = rawHost.trim().trim('[', ']').lowercase()
+        val host = normalizeHost(rawHost)
         if (host.isEmpty()) return false
         if (host == "localhost" ||
             host.endsWith(".local") ||
@@ -85,4 +93,82 @@ object TransportSecurity {
             )
         }
     }
+
+    fun isCleartextAllowedForRequest(
+        url: HttpUrl,
+        allowInsecureLocalHttp: Boolean,
+        allowedCleartextHosts: Set<String>,
+    ): Boolean {
+        if (!allowInsecureLocalHttp) return false
+        if (!url.scheme.equals("http", ignoreCase = true)) return false
+        val requestHost = normalizeHost(url.host)
+        if (requestHost.isEmpty()) return false
+        if (!isPrivateOrLocalHost(requestHost)) return false
+        return allowedCleartextHosts.any { normalizeHost(it) == requestHost }
+    }
+
+    fun cleartextGuardInterceptor(
+        allowInsecureLocalHttp: Boolean,
+        allowedCleartextHosts: Set<String>,
+    ): Interceptor {
+        val normalizedHosts = allowedCleartextHosts
+            .map(::normalizeHost)
+            .filter { it.isNotEmpty() && isPrivateOrLocalHost(it) }
+            .toSet()
+
+        return Interceptor { chain ->
+            val request = chain.request()
+            if (request.url.scheme.equals("http", ignoreCase = true) &&
+                !isCleartextAllowedForRequest(request.url, allowInsecureLocalHttp, normalizedHosts)
+            ) {
+                val host = normalizeHost(request.url.host)
+                val reason = if (!allowInsecureLocalHttp) {
+                    "HTTP non chiffré bloqué vers « $host ». Utilisez https:// ou activez explicitement l'option « réseau local de confiance »."
+                } else if (!isPrivateOrLocalHost(host)) {
+                    "HTTP non chiffré refusé vers l'hôte public « $host ». Seules les adresses de réseau local privé sont autorisées en HTTP."
+                } else {
+                    "HTTP non chiffré refusé vers « $host » : seul l'hôte du serveur configuré est autorisé en HTTP."
+                }
+                throw SecurityException(reason)
+            }
+            chain.proceed(request)
+        }
+    }
+
+    fun connectionSpecsFor(allowCleartext: Boolean): List<ConnectionSpec> =
+        if (allowCleartext) {
+            listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT)
+        } else {
+            listOf(ConnectionSpec.MODERN_TLS)
+        }
+
+    fun applyClientPolicy(
+        builder: OkHttpClient.Builder,
+        endpointScheme: String,
+        allowInsecureLocalHttp: Boolean,
+        allowedCleartextHosts: Set<String>,
+    ): OkHttpClient.Builder {
+        val normalizedHosts = allowedCleartextHosts
+            .map(::normalizeHost)
+            .filter { it.isNotEmpty() && isPrivateOrLocalHost(it) }
+            .toSet()
+        val enableCleartext = allowInsecureLocalHttp &&
+            endpointScheme.equals("http", ignoreCase = true) &&
+            normalizedHosts.isNotEmpty()
+        val guard = cleartextGuardInterceptor(
+            allowInsecureLocalHttp = enableCleartext,
+            allowedCleartextHosts = if (enableCleartext) normalizedHosts else emptySet(),
+        )
+        return builder
+            .connectionSpecs(connectionSpecsFor(enableCleartext))
+            .addInterceptor(guard)
+            .addNetworkInterceptor(guard)
+    }
+
+    /**
+     * Base OkHttpClient builder configuration enforcing HTTPS-only by default.
+     */
+    fun defaultBaseClientBuilder(): OkHttpClient.Builder =
+        OkHttpClient.Builder()
+            .connectionSpecs(connectionSpecsFor(allowCleartext = false))
 }

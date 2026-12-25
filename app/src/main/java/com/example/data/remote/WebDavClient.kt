@@ -43,20 +43,28 @@ data class WebDavResource(
 
 class WebDavClient {
 
-    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+    private val baseClient: OkHttpClient = TransportSecurity.defaultBaseClientBuilder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .followRedirects(false)
         .build()
 
-    private fun clientFor(config: ResolvedWebDavConfig): OkHttpClient {
-        if (config.username.isBlank() && config.password.isBlank()) {
-            return baseClient
+    private fun clientFor(
+        config: ResolvedWebDavConfig,
+        endpointUrl: HttpUrl,
+        allowInsecureLocalHttp: Boolean,
+    ): OkHttpClient {
+        val builder = TransportSecurity.applyClientPolicy(
+            builder = baseClient.newBuilder(),
+            endpointScheme = endpointUrl.scheme,
+            allowInsecureLocalHttp = allowInsecureLocalHttp,
+            allowedCleartextHosts = setOf(endpointUrl.host),
+        )
+        if (config.username.isNotBlank() || config.password.isNotBlank()) {
+            builder.authenticator(WebDavAuthenticator(config.username, config.password))
         }
-        return baseClient.newBuilder()
-            .authenticator(WebDavAuthenticator(config.username, config.password))
-            .build()
+        return builder.build()
     }
 
     private fun buildEndpointUrl(baseUrl: String, relativePath: String, isDirectory: Boolean): String {
@@ -80,14 +88,18 @@ class WebDavClient {
         return builder.build().toString()
     }
 
-    private fun validateAndResolve(settings: VaultSettings): ResolvedWebDavConfig {
+    private fun prepareRequest(settings: VaultSettings): Pair<ResolvedWebDavConfig, OkHttpClient> {
         val config = settings.resolvedWebDavConfig()
-        TransportSecurity.validateEndpointUrl(
+        val endpointUrl = TransportSecurity.validateEndpointUrl(
             rawUrl = config.url,
             allowInsecureLocalHttp = settings.allowInsecureLocalHttp,
             label = settings.storageMode.shortLabel,
         )
-        return config
+        return config to clientFor(
+            config = config,
+            endpointUrl = endpointUrl,
+            allowInsecureLocalHttp = settings.allowInsecureLocalHttp,
+        )
     }
 
     internal fun executeWithSafeRedirects(
@@ -143,8 +155,7 @@ class WebDavClient {
 
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val rootUrl = buildEndpointUrl(config.url, "", isDirectory = true)
             val propfindRequest = Request.Builder()
                 .url(rootUrl)
@@ -193,8 +204,7 @@ class WebDavClient {
         segments: List<String>,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             ensureDirectoryHierarchyInternal(client, config.url, segments)
         }
     }
@@ -231,11 +241,10 @@ class WebDavClient {
         localFile: File,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
+            val (config, client) = prepareRequest(settings)
             if (!localFile.exists() || !localFile.isFile) {
                 throw IOException("Fichier local introuvable : ${localFile.name}")
             }
-            val client = clientFor(config)
             val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
             val tempUrl = buildEndpointUrl(config.url, tempRelativePath, isDirectory = false)
             val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
@@ -267,8 +276,7 @@ class WebDavClient {
         content: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
             val tempUrl = buildEndpointUrl(config.url, tempRelativePath, isDirectory = false)
             val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
@@ -298,8 +306,7 @@ class WebDavClient {
         remoteRelativePath: String,
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val headRequest = Request.Builder()
                 .url(targetUrl)
@@ -342,8 +349,7 @@ class WebDavClient {
         maxBytes: Int = 256,
     ): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val fileUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(fileUrl)
@@ -378,8 +384,7 @@ class WebDavClient {
         remoteRelativeDir: String,
     ): Result<List<WebDavResource>> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val dirUrl = buildEndpointUrl(config.url, remoteRelativeDir, isDirectory = true)
             val propfindRequest = Request.Builder()
                 .url(dirUrl)
@@ -419,10 +424,9 @@ class WebDavClient {
         destinationFile: File,
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
+            val (config, client) = prepareRequest(settings)
             destinationFile.parentFile?.mkdirs()
             val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
-            val client = clientFor(config)
             val fileUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(fileUrl)
@@ -466,8 +470,7 @@ class WebDavClient {
         outputStream: OutputStream,
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val fileUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(fileUrl)
@@ -500,8 +503,7 @@ class WebDavClient {
         remoteRelativePath: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val targetUrl = buildEndpointUrl(config.url, remoteRelativePath, isDirectory = false)
             val request = Request.Builder()
                 .url(targetUrl)
@@ -522,8 +524,7 @@ class WebDavClient {
         newRelativeDir: String,
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val config = validateAndResolve(settings)
-            val client = clientFor(config)
+            val (config, client) = prepareRequest(settings)
             val sourceUrl = buildEndpointUrl(config.url, oldRelativeDir, isDirectory = true)
             val destinationUrl = buildEndpointUrl(config.url, newRelativeDir, isDirectory = true)
             val request = Request.Builder()

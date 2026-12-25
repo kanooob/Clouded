@@ -2,6 +2,14 @@
 
 Le projet suit **SimVer**.
 
+## [3.6.1] - 2026-12-25
+
+### Correctifs
+- Correction de l'option « HTTP (réseau local de confiance) » : `network_security_config.xml` autorise désormais le contrôle dynamique par hôte au niveau OkHttp (`TransportSecurity`) au lieu de bloquer tout le trafic local en clair.
+- Restriction stricte du HTTP en clair à l'unique hôte privé/local du serveur configuré (WebDAV ou S3, y compris en mode virtual-host) via `ConnectionSpec.MODERN_TLS` par défaut et un intercepteur OkHttp dédiés ; HTTPS reste inchangé et tout downgrade ou redirection vers un autre hôte HTTP est bloqué.
+- Avertissement UI renforcé précisant que les identifiants et le contenu transitent en clair sur le réseau local (avec parsing sûr des URL IPv6/majuscules).
+- Tests Robolectric ajoutés (`LocalHttpCleartextPolicyTest`).
+
 ## [3.6.0] - 2026-12-24
 
 *Note : la base de code de départ était versionnée `3.5.0` (`versionCode = 30500`).*

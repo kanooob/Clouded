@@ -39,7 +39,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 class S3StorageClient {
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val baseClient: OkHttpClient = TransportSecurity.defaultBaseClientBuilder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -59,6 +59,16 @@ class S3StorageClient {
             throw IllegalArgumentException("Les clés d'accès S3 (Access Key / Secret Key) sont requises.")
         }
         return parsed
+    }
+
+    private fun clientFor(settings: VaultSettings, baseEndpoint: HttpUrl): OkHttpClient {
+        val targetHost = buildObjectUrl(settings, baseEndpoint, "").host
+        return TransportSecurity.applyClientPolicy(
+            builder = baseClient.newBuilder(),
+            endpointScheme = baseEndpoint.scheme,
+            allowInsecureLocalHttp = settings.allowInsecureLocalHttp,
+            allowedCleartextHosts = setOf(targetHost),
+        ).build()
     }
 
     private fun objectKeyFor(settings: VaultSettings, relativePath: String): String {
@@ -111,6 +121,7 @@ class S3StorageClient {
     suspend fun testConnection(settings: VaultSettings): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val prefix = objectKeyFor(settings, settings.effectiveBackupFolder)
             val url = buildObjectUrl(
                 settings = settings,
@@ -166,7 +177,7 @@ class S3StorageClient {
                     }
                 }
             } finally {
-                runCatching { deleteObjectByKey(settings, baseEndpoint, probeKey) }
+                runCatching { deleteObjectByKey(client, settings, baseEndpoint, probeKey) }
             }
             "Bucket S3 « ${settings.s3Bucket} » accessible (lecture, écriture et suppression vérifiées)."
         }
@@ -179,6 +190,7 @@ class S3StorageClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             if (!localFile.exists() || !localFile.isFile) {
                 throw IOException("Fichier local introuvable : ${localFile.name}")
             }
@@ -202,9 +214,9 @@ class S3StorageClient {
                         throw IOException(formatHttpError("Échec PUT temporaire S3", response.code, response.message, response.body?.string()))
                     }
                 }
-                copyObjectAndDeleteTemp(settings, baseEndpoint, tempKey, finalKey)
+                copyObjectAndDeleteTemp(client, settings, baseEndpoint, tempKey, finalKey)
             } catch (e: Exception) {
-                runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
+                runCatching { deleteObjectByKey(client, settings, baseEndpoint, tempKey) }
                 throw e
             }
         }
@@ -217,6 +229,7 @@ class S3StorageClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val tempRelativePath = buildTempSiblingPath(remoteRelativePath)
             val tempKey = objectKeyFor(settings, tempRelativePath)
             val finalKey = objectKeyFor(settings, remoteRelativePath)
@@ -237,9 +250,9 @@ class S3StorageClient {
                         throw IOException(formatHttpError("Échec PUT métadonnée temporaire S3", response.code, response.message, response.body?.string()))
                     }
                 }
-                copyObjectAndDeleteTemp(settings, baseEndpoint, tempKey, finalKey)
+                copyObjectAndDeleteTemp(client, settings, baseEndpoint, tempKey, finalKey)
             } catch (e: Exception) {
-                runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
+                runCatching { deleteObjectByKey(client, settings, baseEndpoint, tempKey) }
                 throw e
             }
         }
@@ -251,6 +264,7 @@ class S3StorageClient {
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val key = objectKeyFor(settings, remoteRelativePath)
             val url = buildObjectUrl(settings, baseEndpoint, key)
             val req = signRequest(
@@ -279,6 +293,7 @@ class S3StorageClient {
     }
 
     private fun copyObjectAndDeleteTemp(
+        client: OkHttpClient,
         settings: VaultSettings,
         baseEndpoint: HttpUrl,
         tempKey: String,
@@ -301,10 +316,11 @@ class S3StorageClient {
                 throw IOException(formatHttpError("Échec CopyObject S3", response.code, response.message, response.body?.string()))
             }
         }
-        runCatching { deleteObjectByKey(settings, baseEndpoint, tempKey) }
+        runCatching { deleteObjectByKey(client, settings, baseEndpoint, tempKey) }
     }
 
     private fun deleteObjectByKey(
+        client: OkHttpClient,
         settings: VaultSettings,
         baseEndpoint: HttpUrl,
         key: String,
@@ -328,6 +344,7 @@ class S3StorageClient {
     ): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val key = objectKeyFor(settings, remoteRelativePath)
             val url = buildObjectUrl(settings, baseEndpoint, key)
             val request = signRequest(
@@ -367,6 +384,7 @@ class S3StorageClient {
     ): Result<S3ListResult> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val fullPrefix = objectKeyFor(settings, relativePrefix).let {
                 if (it.isNotEmpty() && !it.endsWith("/")) "$it/" else it
             }
@@ -436,6 +454,7 @@ class S3StorageClient {
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             destinationFile.parentFile?.mkdirs()
             val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
             val key = objectKeyFor(settings, remoteRelativePath)
@@ -483,6 +502,7 @@ class S3StorageClient {
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val key = objectKeyFor(settings, remoteRelativePath)
             val url = buildObjectUrl(settings, baseEndpoint, key)
             val request = signRequest(
@@ -520,6 +540,7 @@ class S3StorageClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val key = objectKeyFor(settings, remoteRelativePath)
             val url = buildObjectUrl(settings, baseEndpoint, key)
             val request = signRequest(
@@ -545,6 +566,7 @@ class S3StorageClient {
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val baseEndpoint = validateSettings(settings)
+            val client = clientFor(settings, baseEndpoint)
             val oldFullPrefix = objectKeyFor(settings, oldRelativePrefix).let {
                 if (it.isNotEmpty() && !it.endsWith("/")) "$it/" else it
             }
@@ -553,10 +575,10 @@ class S3StorageClient {
             }
             if (oldFullPrefix == newFullPrefix) return@runCatching false
 
-            val sourceKeys = listAllObjectKeys(settings, baseEndpoint, oldFullPrefix)
+            val sourceKeys = listAllObjectKeys(client, settings, baseEndpoint, oldFullPrefix)
             if (sourceKeys.isEmpty()) return@runCatching false
 
-            val existingDestKeys = listAllObjectKeys(settings, baseEndpoint, newFullPrefix)
+            val existingDestKeys = listAllObjectKeys(client, settings, baseEndpoint, newFullPrefix)
             if (existingDestKeys.isNotEmpty()) {
                 throw IOException("Le dossier de destination existe déjà sur S3.")
             }
@@ -604,6 +626,7 @@ class S3StorageClient {
     }
 
     private fun listAllObjectKeys(
+        client: OkHttpClient,
         settings: VaultSettings,
         baseEndpoint: HttpUrl,
         fullPrefix: String,

@@ -7,7 +7,7 @@ Coffre-fort Android de sauvegarde centralisée pour applications tierces compati
 - **Multi-stockage** : interne privé, dossier externe / carte SD (SAF sans permission large), Nextcloud, ownCloud, WebDAV, SMB/Samba (SMB2/3), NFSv3 (sans root) et stockage objet compatible S3 (AWS S3, MinIO, R2, B2, Scaleway avec support `Session Token` STS et pagination `ListObjectsV2`).
 - **Chiffrement client facultatif (AES-256-GCM)** : désactivé par défaut avec avertissement explicite. Une fois activé, chaque sauvegarde est chiffrée en flux (`CLD1`, blocs de 1 Mio, clé dérivée PBKDF2WithHmacSHA256 210 000 itérations) avant l'envoi, avec clé de récupération affichée une seule fois.
 - **Intégrité et atomicité** : écriture systématique vers un fichier temporaire suivie d'un renommage atomique (`MOVE` / `CopyObject` / rename SAF). Un manifeste distant (`.manifest.json` avec SHA-256 chiffré et en clair) est vérifié après chaque upload avant le passage à `SYNCED` et avant toute restauration (compatible nouveau téléphone). La rétention ne supprime les anciens fichiers qu'après vérification du nouveau.
-- **Transport sécurisé** : HTTPS obligatoire par défaut (`network_security_config.xml` bloque le cleartext global). Le HTTP en clair n'est accepté que vers un hôte local/privé après consentement explicite (« réseau local de confiance »). Les redirections WebDAV `http → https` sont suivies, mais tout downgrade `https → http` est refusé.
+- **Transport sécurisé** : HTTPS obligatoire par défaut (`ConnectionSpec.MODERN_TLS` et intercepteur `TransportSecurity`). Le HTTP en clair n'est accepté que vers l'hôte privé/local exact du serveur configuré (WebDAV ou S3) après consentement explicite (« réseau local de confiance »). `network_security_config.xml` conserve uniquement les autorités système (`system`) et délègue ce filtrage dynamique par hôte à OkHttp (Android ne supportant pas les IP locales dynamiques en XML statique). Les redirections WebDAV `http → https` sont suivies, mais tout downgrade `https → http` ou redirection HTTP vers un autre hôte est refusé.
 - **Modèle multi-appareils (façon Google Drive)** :
   - Même nom d'utilisateur (`vaultUser`) sur plusieurs téléphones = coffre partagé.
   - Nom d'utilisateur différent = coffres séparés.
@@ -55,7 +55,7 @@ L'identité de l'appelant est vérifiée via `Activity.callingPackage` + `callin
 
 ## Versioning
 
-Le projet suit **SimVer** (version courante : `3.6.0`, `versionCode = 30600`).
+Le projet suit **SimVer** (version courante : `3.6.1`, `versionCode = 30601`).
 
 ## Licence
 

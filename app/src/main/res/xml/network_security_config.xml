@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false">
+    <!--
+        Android's static XML network_security_config cannot whitelist arbitrary
+        user-configured LAN IP addresses or hostnames (e.g. 192.168.x.x, 10.x.x.x).
+        All HTTP requests in Clouded route through WebDavClient and S3StorageClient,
+        where TransportSecurity enforces HTTPS-only by default (ConnectionSpec.MODERN_TLS)
+        and restricts cleartext HTTP strictly to the single configured private/local host
+        when explicitly enabled by the user.
+    -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
